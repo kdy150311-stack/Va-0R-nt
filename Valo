@@ -1,7 +1,6 @@
 --!nonstrict
 -- Fearless Contract (용감한 계약) — Valorant External Style Hub
 -- Portable UNC Standard Luau
--- Mobile UI support + smaller size + floating menu button + touch drag
 
 local genv = if type(getgenv) == "function" then getgenv() else _G
 local CLEANUP_KEY = "__FC_VAL_EXT_CLEANUP"
@@ -32,12 +31,19 @@ local LogService = safeCloneref(game:GetService("LogService"))
 
 local LocalPlayer = Players.LocalPlayer
 
--- Mobile detection
-local IS_MOBILE = UserInputService.TouchEnabled and (not UserInputService.KeyboardEnabled or UserInputService.GyroscopeEnabled)
+-- Platform detection (mobile UI support)
+local IS_TOUCH: boolean = UserInputService.TouchEnabled
+local IS_MOBILE: boolean = IS_TOUCH and (not UserInputService.KeyboardEnabled or not UserInputService.MouseEnabled)
+
+-- Filled by the render loop; read by silent aim between frames
+local CURRENT_TARGETS: { any } = {}
+
+-- Assigned further down once the target helpers exist (UI callbacks reference it)
+local setSilentAim: (boolean) -> () = function() end
 
 -- State & Config
 local Config = {
-	MenuOpen = not IS_MOBILE, -- mobile starts closed, open via button
+	MenuOpen = true,
 	MenuKey = Enum.KeyCode.RightShift,
 	ActiveTab = "Main",
 
@@ -49,7 +55,14 @@ local Config = {
 	AimWallCheck = false,
 	ShowFOV = true,
 	FOVRadius = 120,
-	Smoothness = 35, -- 1 \~ 100 (higher = faster)
+	Smoothness = 35, -- 1 ~ 100 (higher = faster)
+
+	-- Silent Aim (rewrites Fire.aimDir, camera never moves)
+	SilentAimEnabled = false,
+	SilentAimFOV = 260, -- pixels from screen center
+	SilentAimTargetPart = "Head", -- "Head" | "Body"
+	SilentAimWallCheck = false,
+	SilentAimUseAimKey = false, -- desktop only: only while Aim Key is held
 
 	-- ESP
 	ESPEnabled = false,
@@ -93,10 +106,47 @@ local SKIN_SAVE_FILE = "fc_val_skins.json"
 
 local MainGui: ScreenGui? = nil
 local RootFrame: Frame? = nil
-local MenuButton: TextButton? = nil
 local ModAlertGui: ScreenGui? = nil
 local FOVCircle: any = nil
 local cleaned = false
+
+-- === Mobile support: viewport-driven UI scale ===
+local GUI_BASE_W = 540
+local GUI_BASE_H = 500
+local uiScale = 1
+local menuPinned = true -- true = stay auto-centered until the user drags it
+local UIScaleObj: UIScale? = nil
+local MenuButton: TextButton? = nil
+
+local function viewportSize(): Vector2
+	local camera = Workspace.CurrentCamera
+	return if camera then camera.ViewportSize else Vector2.new(1280, 720)
+end
+
+local function rootBasePosition(): UDim2
+	local vp = viewportSize()
+	local w = GUI_BASE_W * uiScale
+	local h = GUI_BASE_H * uiScale
+	return UDim2.fromOffset(math.max(0, (vp.X - w) * 0.5), math.max(0, (vp.Y - h) * 0.5))
+end
+
+local function updateUiScale()
+	local vp = viewportSize()
+	local s = math.clamp(math.min((vp.X - 16) / GUI_BASE_W, (vp.Y - 16) / GUI_BASE_H), 0.45, 1)
+	if IS_MOBILE then
+		s = math.min(s, 0.8) -- phones get a smaller menu by default
+	end
+	uiScale = s
+	if UIScaleObj and math.abs(UIScaleObj.Scale - s) > 0.001 then
+		UIScaleObj.Scale = s
+	end
+	if menuPinned and RootFrame then
+		local target = rootBasePosition()
+		if RootFrame.Position ~= target then
+			RootFrame.Position = target
+		end
+	end
+end
 
 -- No Recoil & Skin Changer State
 local WEAPON_IDS = {
@@ -190,7 +240,7 @@ local function getAgentDisplayName(plr: Player?): string
 		return "DUMMY"
 	end
 	local attr = plr:GetAttribute("Agent")
-	if type(attr) \~= "string" or attr == "" then
+	if type(attr) ~= "string" or attr == "" then
 		return "-"
 	end
 	if AgentRegistry and type(AgentRegistry.get) == "function" then
@@ -208,11 +258,11 @@ local function getPlayerSide(plr: Player?): string?
 		return nil
 	end
 	local team = plr.Team
-	if team \~= nil then
+	if team ~= nil then
 		return team.Name
 	end
 	local side = plr:GetAttribute("Side")
-	if type(side) == "string" and side \~= "" then
+	if type(side) == "string" and side ~= "" then
 		return side
 	end
 	return nil
@@ -227,8 +277,8 @@ local function isEnemyPlayer(plr: Player): boolean
 		return false
 	end
 	local mySide = getPlayerSide(LocalPlayer)
-	if mySide \~= nil and targetSide \~= nil then
-		return targetSide \~= mySide
+	if mySide ~= nil and targetSide ~= nil then
+		return targetSide ~= mySide
 	end
 	return true
 end
@@ -266,11 +316,11 @@ local function isWhitelistedScript(scriptPath: string): boolean
 end
 
 local function hasSuspiciousConstants(fn: (...any) -> ...any): boolean
-	if type(debug) \~= "table" or type(debug.getconstants) \~= "function" then
+	if type(debug) ~= "table" or type(debug.getconstants) ~= "function" then
 		return false
 	end
 	local ok, consts = pcall(debug.getconstants, fn)
-	if not ok or type(consts) \~= "table" then
+	if not ok or type(consts) ~= "table" then
 		return false
 	end
 	for _, k in pairs(consts) do
@@ -286,7 +336,7 @@ local function hasSuspiciousConstants(fn: (...any) -> ...any): boolean
 end
 
 local function installWatcherGuard()
-	if type(getconnections) \~= "function" then
+	if type(getconnections) ~= "function" then
 		return
 	end
 	local signals: { RBXScriptSignal } = {
@@ -363,9 +413,75 @@ local function hideESPForModel(entry: { [string]: any })
 	end
 end
 
+-- === Unified __namecall hook ===
+-- One global hook shared by every feature. Handlers return (true, result) to swallow the call,
+-- or (false) to let it continue (after mutating the argument table in place).
+type NamecallHandler = (self: any, method: string, ...any) -> (boolean, any)
+
+local namecall = {
+	installed = false,
+	orig = nil :: ((...any) -> ...any)?,
+	handlers = {} :: { NamecallHandler },
+}
+
+local function getRemote(name: string): Instance?
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	if not remotes then
+		return nil
+	end
+	return remotes:FindFirstChild(name)
+end
+
+local function namecallDispatch(self: any, ...: any): ...any
+	local method = getnamecallmethod()
+	local orig = namecall.orig
+	if not orig then
+		return nil
+	end
+	-- Cheap guard: only the outgoing fire path is interesting, everything else is a straight pass.
+	if method ~= "FireServer" then
+		return orig(self, ...)
+	end
+	local handlers = namecall.handlers
+	for i = 1, #handlers do
+		local ok, handled, result = pcall(handlers[i], self, method, ...)
+		if ok and handled then
+			return result
+		end
+	end
+	return orig(self, ...)
+end
+
+local function ensureNamecallHook(): boolean
+	if namecall.installed then
+		return true
+	end
+	if type(hookmetamethod) ~= "function" or type(newcclosure) ~= "function" or type(getnamecallmethod) ~= "function" then
+		return false
+	end
+	local ok, orig = pcall(hookmetamethod, game, "__namecall", newcclosure(namecallDispatch))
+	if not ok or type(orig) ~= "function" then
+		return false
+	end
+	namecall.orig = orig
+	namecall.installed = true
+	return true
+end
+
+local function removeNamecallHook()
+	if not namecall.installed or not namecall.orig then
+		return
+	end
+	if type(hookmetamethod) == "function" then
+		pcall(hookmetamethod, game, "__namecall", namecall.orig)
+	end
+	namecall.installed = false
+	namecall.orig = nil
+end
+
 -- No Recoil & All Skins Implementation
 local function deepCopySimple(v: any): any
-	if type(v) \~= "table" then
+	if type(v) ~= "table" then
 		return v
 	end
 	local out = {}
@@ -394,7 +510,7 @@ local function safeRequireChild(parent: Instance?, ...: string): any
 end
 
 local function backupAndSetField(tbl: any, key: string, newVal: any)
-	if type(tbl) \~= "table" or table.isfrozen(tbl) then
+	if type(tbl) ~= "table" or table.isfrozen(tbl) then
 		return
 	end
 	if not recoilBackups.mods[tbl] then
@@ -516,7 +632,7 @@ local function setNoRecoil(enabled: boolean)
 end
 
 local function saveSkinLoadout()
-	if type(writefile) \~= "function" then
+	if type(writefile) ~= "function" then
 		return
 	end
 	pcall(function()
@@ -529,7 +645,7 @@ local function saveSkinLoadout()
 end
 
 local function loadSkinLoadout()
-	if type(readfile) \~= "function" then
+	if type(readfile) ~= "function" then
 		return
 	end
 	pcall(function()
@@ -566,11 +682,11 @@ local function buildSpoofSkinSnapshot(): { [string]: any }
 end
 
 local function fireSignalListeners(remote: Instance?, payload: any)
-	if not remote or not remote:IsA("RemoteEvent") or type(getconnections) \~= "function" then
+	if not remote or not remote:IsA("RemoteEvent") or type(getconnections) ~= "function" then
 		return
 	end
 	local ok, conns = pcall(getconnections, remote.OnClientEvent)
-	if not ok or type(conns) \~= "table" then
+	if not ok or type(conns) ~= "table" then
 		return
 	end
 	for _, conn in ipairs(conns) do
@@ -614,6 +730,38 @@ local function pushSkinSnapshot(snapshot: { [string]: any })
 		end)
 	end
 end
+
+local function skinNamecallHandler(self: any, method: string, ...: any): (boolean, any)
+	if method ~= "FireServer" or not Config.UnlockAllSkins then
+		return false, nil
+	end
+	if type(checkcaller) == "function" and checkcaller() then
+		return false, nil
+	end
+	local skinActionRemote = getRemote("SkinAction")
+	if not skinActionRemote or self ~= skinActionRemote then
+		return false, nil
+	end
+	local action, weaponId, skinId, chroma = ...
+	if action == "Equip" and type(weaponId) == "string" and type(skinId) == "string" then
+		skinBypassState.localEquipped[weaponId] = skinId
+		saveSkinLoadout()
+		task.defer(function()
+			pushSkinSnapshot(buildSpoofSkinSnapshot())
+		end)
+		return true, nil
+	elseif action == "SelectChroma" and type(skinId) == "string" and type(chroma) == "string" then
+		skinBypassState.localChromas[skinId] = chroma
+		saveSkinLoadout()
+		task.defer(function()
+			pushSkinSnapshot(buildSpoofSkinSnapshot())
+		end)
+		return true, nil
+	end
+	return false, nil
+end
+
+table.insert(namecall.handlers, skinNamecallHandler)
 
 local function setUnlockAllSkins(enabled: boolean)
 	Config.UnlockAllSkins = enabled
@@ -701,43 +849,10 @@ local function setUnlockAllSkins(enabled: boolean)
 
 		pushSkinSnapshot(buildSpoofSkinSnapshot())
 
-		-- Intercept SkinAction Equip / SelectChroma locally
-		if (not skinBypassState.hookInstalled) and skinActionRemote and type(hookmetamethod) == "function" and type(newcclosure) == "function" and type(getnamecallmethod) == "function" and type(checkcaller) == "function" then
-			local origNc: ((...any) -> ...any)? = nil
-			origNc = hookmetamethod(game, "__namecall", newcclosure(function(self: any, ...: any)
-				local method = getnamecallmethod()
-				if (not checkcaller()) and Config.UnlockAllSkins and method == "FireServer" and self == skinActionRemote then
-					local action, weaponId, skinId, chroma = ...
-					if action == "Equip" and type(weaponId) == "string" and type(skinId) == "string" then
-						skinBypassState.localEquipped[weaponId] = skinId
-						saveSkinLoadout()
-						task.defer(function()
-							pushSkinSnapshot(buildSpoofSkinSnapshot())
-						end)
-						return nil
-					elseif action == "SelectChroma" and type(skinId) == "string" and type(chroma) == "string" then
-						skinBypassState.localChromas[skinId] = chroma
-						saveSkinLoadout()
-						task.defer(function()
-							pushSkinSnapshot(buildSpoofSkinSnapshot())
-						end)
-						return nil
-					end
-				end
-				if origNc then
-					return origNc(self, ...)
-				end
-				return nil
-			end))
-			skinBypassState.origNamecall = origNc
-			skinBypassState.hookInstalled = true
-		end
+		-- Intercept SkinAction Equip / SelectChroma locally (handler is registered once at load)
+		ensureNamecallHook()
 	else
-		if skinBypassState.hookInstalled and skinBypassState.origNamecall and type(hookmetamethod) == "function" then
-			pcall(hookmetamethod, game, "__namecall", skinBypassState.origNamecall)
-			skinBypassState.hookInstalled = false
-			skinBypassState.origNamecall = nil
-		end
+		-- The shared hook stays installed; the handler itself is gated on Config.UnlockAllSkins.
 
 		if SkinState and not table.isfrozen(SkinState) then
 			if skinBypassState.origSkinGet then
@@ -774,6 +889,9 @@ local function cleanup()
 
 	pcall(setNoRecoil, false)
 	pcall(setUnlockAllSkins, false)
+	pcall(removeNamecallHook)
+	MenuButton = nil
+	UIScaleObj = nil
 
 	pcall(function()
 		RunService:UnbindFromRenderStep(AIM_BIND_NAME)
@@ -848,7 +966,7 @@ local function inputToString(inp: any): string
 end
 
 local function isInputHeld(inp: any): boolean
-	if typeof(inp) \~= "EnumItem" then
+	if typeof(inp) ~= "EnumItem" then
 		return false
 	end
 	if inp.EnumType == Enum.UserInputType then
@@ -992,86 +1110,58 @@ local function buildUI()
 	gui.Parent = getGuiParent()
 	MainGui = gui
 
-	-- Floating Menu Button (always present, especially useful on mobile)
-	local menuBtn = Instance.new("TextButton")
-	menuBtn.Name = "MenuToggle"
-	menuBtn.Size = UDim2.fromOffset(48, 48)
-	menuBtn.Position = UDim2.new(1, -64, 0, 18)
-	menuBtn.AnchorPoint = Vector2.new(0, 0)
-	menuBtn.BackgroundColor3 = Colors.Accent
-	menuBtn.BorderSizePixel = 0
-	menuBtn.Font = Enum.Font.GothamBold
-	menuBtn.TextSize = 14
-	menuBtn.TextColor3 = Colors.Text
-	menuBtn.Text = "FC"
-	menuBtn.ZIndex = 50
-	menuBtn.Parent = gui
-	MenuButton = menuBtn
-
-	local menuBtnStroke = Instance.new("UIStroke")
-	menuBtnStroke.Color = Colors.Text
-	menuBtnStroke.Thickness = 1.5
-	menuBtnStroke.Transparency = 0.3
-	menuBtnStroke.Parent = menuBtn
-
-	local menuBtnCorner = Instance.new("UICorner")
-	menuBtnCorner.CornerRadius = UDim.new(0, 10)
-	menuBtnCorner.Parent = menuBtn
-
-	-- make floating button itself draggable a bit on mobile
-	do
-		local btnDragging = false
-		local btnDragStart: Vector3? = nil
-		local btnStartPos: UDim2? = nil
-
-		trackConn(menuBtn.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-				btnDragging = true
-				btnDragStart = input.Position
-				btnStartPos = menuBtn.Position
-			end
-		end))
-
-		trackConn(UserInputService.InputChanged:Connect(function(input)
-			if btnDragging and btnDragStart and btnStartPos and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-				local delta = input.Position - btnDragStart
-				menuBtn.Position = UDim2.new(
-					btnStartPos.X.Scale,
-					btnStartPos.X.Offset + delta.X,
-					btnStartPos.Y.Scale,
-					btnStartPos.Y.Offset + delta.Y
-				)
-			end
-		end))
-
-		trackConn(UserInputService.InputEnded:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-				btnDragging = false
-			end
-		end))
-	end
-
-	trackConn(menuBtn.MouseButton1Click:Connect(function()
-		-- only toggle if it wasn't a big drag (simple click)
-		Config.MenuOpen = not Config.MenuOpen
-		if RootFrame then
-			RootFrame.Visible = Config.MenuOpen
-		end
-	end))
-
-	-- Main Window size: smaller on mobile
-	local winW = if IS_MOBILE then 380 else 540
-	local winH = if IS_MOBILE then 420 else 500
-
 	local root = Instance.new("Frame")
 	root.Name = "Root"
-	root.Size = UDim2.fromOffset(winW, winH)
-	root.Position = UDim2.new(0.5, -winW / 2, 0.5, -winH / 2)
+	root.Size = UDim2.fromOffset(GUI_BASE_W, GUI_BASE_H)
+	root.Position = UDim2.new(0.5, -270, 0.5, -250)
 	root.BackgroundColor3 = Colors.Bg
 	root.BorderSizePixel = 0
 	root.Visible = Config.MenuOpen
 	root.Parent = gui
 	RootFrame = root
+
+	local rootScale = Instance.new("UIScale")
+	rootScale.Parent = root
+	UIScaleObj = rootScale
+	updateUiScale()
+
+	-- Menu toggle pinned to the top-left corner (touch friendly)
+	local btnSize = if IS_MOBILE then 48 else 40
+	local menuBtn = Instance.new("TextButton")
+	menuBtn.Name = "MenuToggle"
+	menuBtn.Size = UDim2.fromOffset(btnSize, btnSize)
+	menuBtn.Position = UDim2.fromOffset(12, 12)
+	menuBtn.BackgroundColor3 = Colors.Surface
+	menuBtn.BorderSizePixel = 0
+	menuBtn.Text = ""
+	menuBtn.AutoButtonColor = false
+	menuBtn.Parent = gui
+	MenuButton = menuBtn
+
+	local btnStroke = Instance.new("UIStroke")
+	btnStroke.Color = Colors.Border
+	btnStroke.Thickness = 1
+	btnStroke.Parent = menuBtn
+
+	for i = 1, 3 do
+		local bar = Instance.new("Frame")
+		bar.Size = UDim2.fromOffset(math.floor(btnSize * 0.5), 2)
+		bar.Position = UDim2.fromOffset(math.floor(btnSize * 0.25), math.floor(btnSize / 2) + (i - 2) * 6 - 1)
+		bar.BackgroundColor3 = Colors.Text
+		bar.BorderSizePixel = 0
+		bar.Parent = menuBtn
+	end
+
+	local function setMenuOpen(open: boolean)
+		Config.MenuOpen = open
+		root.Visible = open
+		btnStroke.Color = if open then Colors.Accent else Colors.Border
+	end
+
+	trackConn(menuBtn.MouseButton1Click:Connect(function()
+		setMenuOpen(not Config.MenuOpen)
+	end))
+	setMenuOpen(Config.MenuOpen)
 
 	local rootStroke = Instance.new("UIStroke")
 	rootStroke.Color = Colors.Border
@@ -1129,45 +1219,61 @@ local function buildUI()
 	hint.TextSize = 11
 	hint.TextXAlignment = Enum.TextXAlignment.Right
 	hint.TextColor3 = Colors.Muted
-	hint.Text = if IS_MOBILE then "[BTN]" else ("[" .. inputToString(Config.MenuKey) .. "]")
+	hint.Text = "[" .. inputToString(Config.MenuKey) .. "]"
 	hint.Parent = header
 	menuHintLabel = hint
 
-	-- Dragging (mouse + touch)
-	local dragging = false
-	local dragStart: Vector3? = nil
-	local startPos: UDim2? = nil
+	-- Dragging (mouse + touch, honours the mobile UI scale)
+	local function makeDraggable(handle: GuiObject)
+		local dragging = false
+		local dragStart: Vector3? = nil
+		local startPos: UDim2? = nil
 
-	trackConn(header.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		local function applyDrag(pos: Vector3)
+			if not dragging or not dragStart or not startPos then
+				return
+			end
+			local delta = pos - dragStart
+			local vp = viewportSize()
+			local visualW = GUI_BASE_W * uiScale
+			local visualH = GUI_BASE_H * uiScale
+			local nx = math.clamp(startPos.X.Offset + delta.X, -(visualW - 90), vp.X - 90)
+			local ny = math.clamp(startPos.Y.Offset + delta.Y, 0, vp.Y - 60)
+			root.Position = UDim2.new(0, nx, 0, ny)
+		end
+
+		trackConn(handle.InputBegan:Connect(function(input)
+			if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
+				return
+			end
 			dragging = true
+			menuPinned = false
 			dragStart = input.Position
 			startPos = root.Position
-		end
-	end))
+			trackConn(input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End or input.UserInputState == Enum.UserInputState.Cancel then
+					dragging = false
+				elseif dragging then
+					applyDrag(input.Position)
+				end
+			end))
+		end))
 
-	trackConn(UserInputService.InputChanged:Connect(function(input)
-		if dragging and dragStart and startPos and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-			local delta = input.Position - dragStart
-			root.Position = UDim2.new(
-				startPos.X.Scale,
-				startPos.X.Offset + delta.X,
-				startPos.Y.Scale,
-				startPos.Y.Offset + delta.Y
-			)
-		end
-	end))
+		trackConn(handle.InputChanged:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+				applyDrag(input.Position)
+			end
+		end))
+	end
 
-	trackConn(UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging = false
-		end
-	end))
+	makeDraggable(header)
+	makeDraggable(badge)
+	makeDraggable(title)
+	makeDraggable(hint)
 
 	-- Left Sidebar Tabs
-	local sideW = if IS_MOBILE then 96 else 122
 	local sidebar = Instance.new("Frame")
-	sidebar.Size = UDim2.new(0, sideW, 1, -40)
+	sidebar.Size = UDim2.new(0, 122, 1, -40)
 	sidebar.Position = UDim2.fromOffset(0, 40)
 	sidebar.BackgroundColor3 = Colors.Surface
 	sidebar.BorderSizePixel = 0
@@ -1181,8 +1287,8 @@ local function buildUI()
 	sideDivider.Parent = sidebar
 
 	local contentArea = Instance.new("Frame")
-	contentArea.Size = UDim2.new(1, -sideW, 1, -40)
-	contentArea.Position = UDim2.fromOffset(sideW, 40)
+	contentArea.Size = UDim2.new(1, -122, 1, -40)
+	contentArea.Position = UDim2.fromOffset(122, 40)
 	contentArea.BackgroundColor3 = Colors.Bg
 	contentArea.BorderSizePixel = 0
 	contentArea.Parent = root
@@ -1215,7 +1321,7 @@ local function buildUI()
 		btn.BackgroundColor3 = Colors.Surface
 		btn.BorderSizePixel = 0
 		btn.Font = Enum.Font.GothamBold
-		btn.TextSize = if IS_MOBILE then 11 else 12
+		btn.TextSize = 12
 		btn.TextXAlignment = Enum.TextXAlignment.Left
 		btn.TextColor3 = Colors.Muted
 		btn.Text = "   " .. string.upper(tName)
@@ -1402,8 +1508,9 @@ local function buildUI()
 		valLbl.Parent = row
 
 		local track = Instance.new("TextButton")
-		track.Size = UDim2.new(1, -20, 0, 8)
-		track.Position = UDim2.fromOffset(10, 31)
+		local trackH = if IS_TOUCH then 14 else 8
+		track.Size = UDim2.new(1, -20, 0, trackH)
+		track.Position = UDim2.fromOffset(10, if IS_TOUCH then 28 else 31)
 		track.BackgroundColor3 = Colors.Surface
 		track.BorderSizePixel = 0
 		track.Text = ""
@@ -1589,6 +1696,24 @@ local function buildUI()
 	end)
 	addInfoRow(mainPage, "Team Check", "AUTO (ENEMY ONLY)", 10)
 
+	addSection(mainPage, "SILENT AIM", 11)
+	addToggle(mainPage, "Silent Aim Enabled", Config.SilentAimEnabled, 12, function(v)
+		setSilentAim(v)
+	end)
+	addSlider(mainPage, "Silent FOV (px)", 20, 600, Config.SilentAimFOV, 13, function(v)
+		Config.SilentAimFOV = v
+	end)
+	addCycle(mainPage, "Silent Target Part", { "Head", "Body" }, if Config.SilentAimTargetPart == "Body" then 2 else 1, 14, function(v)
+		Config.SilentAimTargetPart = v
+	end)
+	addToggle(mainPage, "Silent Wall Check", Config.SilentAimWallCheck, 15, function(v)
+		Config.SilentAimWallCheck = v
+	end)
+	addToggle(mainPage, "Silent: Only While Aim Key (PC)", Config.SilentAimUseAimKey, 16, function(v)
+		Config.SilentAimUseAimKey = v
+	end)
+	addInfoRow(mainPage, "Silent Mode", "AIMDIR SPOOF (SERVER HIT)", 17)
+
 	-- ESP TAB
 	local espPage = tabPages.ESP
 	addSection(espPage, "ESP SETTINGS", 1)
@@ -1629,7 +1754,7 @@ local function buildUI()
 	addSection(cfgPage, "MENU & SYSTEM", 1)
 	addKeybind(cfgPage, "Menu Keybind", Config.MenuKey, false, 2, function(item)
 		Config.MenuKey = item :: Enum.KeyCode
-		if menuHintLabel and not IS_MOBILE then
+		if menuHintLabel then
 			menuHintLabel.Text = "[" .. inputToString(Config.MenuKey) .. "]"
 		end
 	end)
@@ -1654,12 +1779,33 @@ local function buildUI()
 		cleanup()
 	end))
 
+	local recenterBtn = Instance.new("TextButton")
+	recenterBtn.Size = UDim2.new(1, -4, 0, 36)
+	recenterBtn.BackgroundColor3 = Colors.Card
+	recenterBtn.BorderSizePixel = 0
+	recenterBtn.Font = Enum.Font.GothamBold
+	recenterBtn.TextSize = 12
+	recenterBtn.TextColor3 = Colors.Text
+	recenterBtn.Text = "RE-CENTER MENU"
+	recenterBtn.LayoutOrder = 4
+	recenterBtn.Parent = cfgPage
+
+	local rStroke = Instance.new("UIStroke")
+	rStroke.Color = Colors.Border
+	rStroke.Thickness = 1
+	rStroke.Parent = recenterBtn
+
+	trackConn(recenterBtn.MouseButton1Click:Connect(function()
+		menuPinned = true
+		updateUiScale()
+	end))
+
 	selectTab(Config.ActiveTab)
 
-	-- Menu Toggle & Keybind Capture (keyboard still works on PC)
+	-- Menu Toggle & Keybind Capture
 	trackConn(UserInputService.InputBegan:Connect(function(input, _gameProcessed)
 		if waitingForBind then
-			if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode \~= Enum.KeyCode.Unknown then
+			if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode ~= Enum.KeyCode.Unknown then
 				waitingForBind(input.KeyCode)
 			elseif
 				input.UserInputType == Enum.UserInputType.MouseButton1
@@ -1672,10 +1818,7 @@ local function buildUI()
 		end
 
 		if (not UserInputService:GetFocusedTextBox()) and input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode == Config.MenuKey then
-			Config.MenuOpen = not Config.MenuOpen
-			if RootFrame then
-				RootFrame.Visible = Config.MenuOpen
-			end
+			setMenuOpen(not Config.MenuOpen)
 		end
 	end))
 end
@@ -1696,11 +1839,11 @@ local function gatherTargets(): { TargetEntry }
 	local seenModels: { [Model]: boolean } = {}
 
 	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr \~= LocalPlayer then
+		if plr ~= LocalPlayer then
 			local char = plr.Character
 			if char and char:IsDescendantOf(Workspace) then
 				local side = getPlayerSide(plr)
-				if side \~= "Observers" then
+				if side ~= "Observers" then
 					local hum = char:FindFirstChildOfClass("Humanoid")
 					local hrp = char:FindFirstChild("HumanoidRootPart")
 					local head = char:FindFirstChild("Head") or hrp
@@ -1789,7 +1932,7 @@ local function isLocalPlayerAlive(): boolean
 		return false
 	end
 	local hum = char:FindFirstChildOfClass("Humanoid")
-	return hum \~= nil and hum.Health > 0
+	return hum ~= nil and hum.Health > 0
 end
 
 local function isCursorOverMenu(): boolean
@@ -1804,6 +1947,107 @@ local function isCursorOverMenu(): boolean
 		and pos.Y >= absPos.Y
 		and pos.Y <= absPos.Y + absSize.Y
 end
+
+-- === Silent Aim (rewrites the outgoing Fire.aimDir) ===
+-- The server raycasts from `origin` along `aimDir`; replacing aimDir is enough, so the camera
+-- never moves and the shot still lands on the target.
+local silentAimState = {
+	shots = 0,
+	last = "-",
+	lastDist = 0,
+	lastLog = 0,
+}
+
+setSilentAim = function(enabled: boolean)
+	Config.SilentAimEnabled = enabled
+	if enabled then
+		ensureNamecallHook()
+	end
+end
+
+local function silentAimPickTarget(origin: Vector3): BasePart?
+	local camera = Workspace.CurrentCamera
+	if not camera then
+		return nil
+	end
+	local vp = camera.ViewportSize
+	local center = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+	local bestDist = Config.SilentAimFOV
+	local bestPart: BasePart? = nil
+	local bestLabel = "-"
+	for _, t in ipairs(CURRENT_TARGETS) do
+		local hum = t.humanoid
+		if t.isEnemy and hum and hum.Health > 0 then
+			local part = if Config.SilentAimTargetPart == "Body" then t.hrp else t.head
+			if part and part.Parent ~= nil then
+				local scr, onScreen = camera:WorldToViewportPoint(part.Position)
+				if onScreen and scr.Z > 0 then
+					local dist = (Vector2.new(scr.X, scr.Y) - center).Magnitude
+					if dist <= bestDist then
+						if (not Config.SilentAimWallCheck) or isPartVisible(camera, part, t.model) then
+							bestDist = dist
+							bestPart = part
+							bestLabel = tostring(t.agentName)
+						end
+					end
+				end
+			end
+		end
+	end
+	silentAimState.last = bestLabel
+	silentAimState.lastDist = bestDist
+	return bestPart
+end
+
+local function silentAimNamecallHandler(self: any, method: string, ...: any): (boolean, any)
+	if method ~= "FireServer" or not Config.SilentAimEnabled then
+		return false, nil
+	end
+	if type(checkcaller) == "function" and checkcaller() then
+		return false, nil
+	end
+	if Config.SilentAimUseAimKey and (not IS_MOBILE) and not isInputHeld(Config.AimKey) then
+		return false, nil
+	end
+	local fireRemote = getRemote("Fire")
+	if not fireRemote or self ~= fireRemote then
+		return false, nil
+	end
+	local payload = ...
+	if type(payload) ~= "table" then
+		return false, nil
+	end
+	local origin = payload.origin
+	if typeof(origin) ~= "Vector3" then
+		return false, nil
+	end
+	local part = silentAimPickTarget(origin)
+	if not part then
+		return false, nil
+	end
+	local dir = part.Position - origin
+	if dir.Magnitude < 1 then
+		return false, nil
+	end
+	if typeof(payload.aimDir) == "Vector3" then
+		payload.aimDir = dir.Unit
+	elseif typeof(payload.dir) == "Vector3" then
+		payload.dir = dir.Unit
+	elseif typeof(payload.direction) == "Vector3" then
+		payload.direction = dir.Unit
+	else
+		return false, nil
+	end
+	silentAimState.shots += 1
+	local now = os.clock()
+	if now - silentAimState.lastLog > 0.5 then
+		silentAimState.lastLog = now
+		print(string.format("[V!L0rant] silent aim -> %s (%.0fpx, shot %d)", silentAimState.last, silentAimState.lastDist, silentAimState.shots))
+	end
+	return false, nil
+end
+
+table.insert(namecall.handlers, silentAimNamecallHandler)
 
 -- ESP Pool Management
 local function getOrCreateESP(model: Model): { [string]: any }?
@@ -1857,6 +2101,10 @@ local function startLoop()
 				return
 			end
 
+			if RootFrame then
+				updateUiScale()
+			end
+
 			local vp = camera.ViewportSize
 			local center = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
 
@@ -1869,6 +2117,7 @@ local function startLoop()
 
 			local targets = gatherTargets()
 			latestTargets = targets
+			CURRENT_TARGETS = targets
 			local activeModels: { [Model]: boolean } = {}
 			for _, t in ipairs(targets) do
 				activeModels[t.model] = true
@@ -2004,12 +2253,10 @@ local function startLoop()
 			if waitingForBind or UserInputService:GetFocusedTextBox() then
 				return
 			end
-			if Config.AimKey == Enum.UserInputType.MouseButton1 and isCursorOverMenu() then
+			if (not IS_MOBILE) and Config.AimKey == Enum.UserInputType.MouseButton1 and isCursorOverMenu() then
 				return
 			end
-			if not isInputHeld(Config.AimKey) then
-				-- On mobile, if AimMode is Camera and no proper hold key, we still respect the keybind.
-				-- User can rebind or just hold the assigned input if the executor supports it.
+			if (not IS_MOBILE) and not isInputHeld(Config.AimKey) then
 				remX = 0
 				remY = 0
 				return
@@ -2060,7 +2307,7 @@ local function startLoop()
 			jitterPhase += dt * 7.5
 
 			if Config.AimMode == "Mouse" and type(mousemoverel) == "function" then
-				local rbxActive = type(isrbxactive) \~= "function" or isrbxactive()
+				local rbxActive = type(isrbxactive) ~= "function" or isrbxactive()
 				if not rbxActive then
 					return
 				end
@@ -2089,7 +2336,7 @@ local function startLoop()
 				remX -= moveX
 				remY -= moveY
 
-				if moveX \~= 0 or moveY \~= 0 then
+				if moveX ~= 0 or moveY ~= 0 then
 					mousemoverel(moveX, moveY)
 				end
 			else
@@ -2131,6 +2378,14 @@ end
 installWatcherGuard()
 buildUI()
 startLoop()
+
+-- Small API surface (useful for keybind-free toggles on mobile / quick tests)
+genv.VL0RANT = {
+	config = Config,
+	silentAim = setSilentAim,
+	state = silentAimState,
+	cleanup = cleanup,
+}
 
 for _, plr in ipairs(Players:GetPlayers()) do
 	checkModeratorPlayer(plr)
