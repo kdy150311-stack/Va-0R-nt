@@ -1,0 +1,2060 @@
+--!nonstrict
+-- Fearless Contract (용감한 계약) — Valorant External Style Hub
+-- Portable UNC Standard Luau
+
+local genv = if type(getgenv) == "function" then getgenv() else _G
+local CLEANUP_KEY = "__FC_VAL_EXT_CLEANUP"
+
+if type(genv[CLEANUP_KEY]) == "function" then
+	pcall(genv[CLEANUP_KEY])
+end
+
+local function safeCloneref(inst: Instance): any
+	if type(cloneref) == "function" then
+		local ok, ref = pcall(cloneref, inst)
+		if ok and ref then
+			return ref
+		end
+	end
+	return inst
+end
+
+local Players: Players = safeCloneref(game:GetService("Players"))
+local RunService: RunService = safeCloneref(game:GetService("RunService"))
+local UserInputService: UserInputService = safeCloneref(game:GetService("UserInputService"))
+local Workspace: Workspace = safeCloneref(game:GetService("Workspace"))
+local CoreGui: CoreGui = safeCloneref(game:GetService("CoreGui"))
+local ReplicatedStorage: ReplicatedStorage = safeCloneref(game:GetService("ReplicatedStorage"))
+local HttpService: HttpService = safeCloneref(game:GetService("HttpService"))
+local ScriptContext = safeCloneref(game:GetService("ScriptContext"))
+local LogService = safeCloneref(game:GetService("LogService"))
+
+local LocalPlayer = Players.LocalPlayer
+
+-- State & Config
+local Config = {
+	MenuOpen = true,
+	MenuKey = Enum.KeyCode.RightShift,
+	ActiveTab = "Main",
+
+	-- Main (Aimbot)
+	AimbotEnabled = false,
+	AimMode = "Camera", -- "Camera" | "Mouse"
+	AimKey = Enum.UserInputType.MouseButton2, -- KeyCode or UserInputType
+	AimTargetPart = "Head", -- "Head" | "Body"
+	AimWallCheck = false,
+	ShowFOV = true,
+	FOVRadius = 120,
+	Smoothness = 35, -- 1 ~ 100 (higher = faster)
+
+	-- ESP
+	ESPEnabled = false,
+	ESPTeamCheck = true, -- true = enemies only, false = all (red enemy, green ally)
+	ESPLine = true,
+	ESPBox = true,
+	ESPAgent = true,
+	ESPHealth = true,
+
+	-- Misc
+	NoRecoil = false,
+	UnlockAllSkins = false,
+}
+
+local Colors = {
+	Bg = Color3.fromRGB(13, 15, 19),
+	Surface = Color3.fromRGB(20, 23, 30),
+	Card = Color3.fromRGB(26, 30, 40),
+	CardHover = Color3.fromRGB(34, 39, 52),
+	Border = Color3.fromRGB(43, 48, 62),
+	Accent = Color3.fromRGB(255, 70, 85),
+	AccentHover = Color3.fromRGB(255, 94, 107),
+	AccentDim = Color3.fromRGB(120, 34, 42),
+	Text = Color3.fromRGB(236, 232, 225),
+	Muted = Color3.fromRGB(139, 146, 165),
+	Enemy = Color3.fromRGB(255, 70, 85),
+	Ally = Color3.fromRGB(65, 225, 125),
+	Black = Color3.fromRGB(0, 0, 0),
+	HealthHigh = Color3.fromRGB(70, 230, 125),
+	HealthMid = Color3.fromRGB(245, 200, 65),
+	HealthLow = Color3.fromRGB(255, 70, 85),
+}
+
+local CONNECTIONS: { RBXScriptConnection } = {}
+local DISABLED_AC_CONNS: { any } = {}
+local ESP_POOL: { [Model]: { [string]: any } } = {}
+local DISMISSED_MODS: { [number]: boolean } = {}
+local MOD_NAME_TARGET = "maxoneluzv"
+local AIM_BIND_NAME = "FC_ValExt_Aim"
+local SKIN_SAVE_FILE = "fc_val_skins.json"
+
+local MainGui: ScreenGui? = nil
+local RootFrame: Frame? = nil
+local ModAlertGui: ScreenGui? = nil
+local FOVCircle: any = nil
+local cleaned = false
+
+-- No Recoil & Skin Changer State
+local WEAPON_IDS = {
+	"AK",
+	"Phantom",
+	"Bulldog",
+	"Ranger",
+	"Warden",
+	"Anvil",
+	"Ares",
+	"SilentSMG",
+	"Stinger",
+	"Classic",
+	"Shorty",
+	"Frenzy",
+	"Ghost",
+	"Bandit",
+	"Revolver",
+	"Bucky",
+	"Scattergun",
+	"Marshal",
+	"Outlaw",
+	"Harpoon",
+}
+
+local recoilBackups: {
+	mods: { [any]: { [string]: any } },
+	weapons: { [any]: { recoil: { [string]: any }?, camera: { [string]: any }? } },
+} = {
+	mods = {},
+	weapons = {},
+}
+
+local skinBypassState: {
+	hookInstalled: boolean,
+	origNamecall: ((...any) -> ...any)?,
+	origSkinGet: ((...any) -> ...any)?,
+	origSkinSubscribe: ((...any) -> ...any)?,
+	realShopState: { [string]: any }?,
+	realSkinState: { [string]: any }?,
+	localEquipped: { [string]: string },
+	localChromas: { [string]: string },
+} = {
+	hookInstalled = false,
+	origNamecall = nil,
+	origSkinGet = nil,
+	origSkinSubscribe = nil,
+	realShopState = nil,
+	realSkinState = nil,
+	localEquipped = {},
+	localChromas = {},
+}
+
+local function trackConn(conn: RBXScriptConnection): RBXScriptConnection
+	table.insert(CONNECTIONS, conn)
+	return conn
+end
+
+-- Agent Registry Resolution
+local AGENT_FALLBACK: { [string]: string } = {
+	Vane = "VANE",
+	Ruina = "RUINA",
+	Mudie = "MUDIE",
+	Naima = "NAIMA",
+	Nihong = "NIHONG",
+	Heimeng = "HEIMENG",
+	Yelu = "YELU",
+	Weisi = "WEISI",
+	Xiasi = "XIASI",
+	Guinaifen = "GUINAIFEN",
+}
+
+local AgentRegistry: any = nil
+do
+	local ok, mod = pcall(function()
+		local shared = ReplicatedStorage:FindFirstChild("Shared")
+		local cfg = shared and shared:FindFirstChild("Config")
+		local reg = cfg and cfg:FindFirstChild("AgentRegistry")
+		if reg and reg:IsA("ModuleScript") then
+			return require(reg)
+		end
+		return nil
+	end)
+	if ok and type(mod) == "table" then
+		AgentRegistry = mod
+	end
+end
+
+local function getAgentDisplayName(plr: Player?): string
+	if not plr then
+		return "DUMMY"
+	end
+	local attr = plr:GetAttribute("Agent")
+	if type(attr) ~= "string" or attr == "" then
+		return "-"
+	end
+	if AgentRegistry and type(AgentRegistry.get) == "function" then
+		local ok, info = pcall(AgentRegistry.get, attr)
+		if ok and type(info) == "table" then
+			return tostring(info.DISPLAY_NAME or info.ID or attr)
+		end
+	end
+	return AGENT_FALLBACK[attr] or string.upper(attr)
+end
+
+-- Team / Side Resolution (matches game's Team / Side attribute logic)
+local function getPlayerSide(plr: Player?): string?
+	if not plr then
+		return nil
+	end
+	local team = plr.Team
+	if team ~= nil then
+		return team.Name
+	end
+	local side = plr:GetAttribute("Side")
+	if type(side) == "string" and side ~= "" then
+		return side
+	end
+	return nil
+end
+
+local function isEnemyPlayer(plr: Player): boolean
+	if plr == LocalPlayer then
+		return false
+	end
+	local targetSide = getPlayerSide(plr)
+	if targetSide == "Observers" then
+		return false
+	end
+	local mySide = getPlayerSide(LocalPlayer)
+	if mySide ~= nil and targetSide ~= nil then
+		return targetSide ~= mySide
+	end
+	return true
+end
+
+-- Client Anti-Cheat Watcher Guard
+local CORE_SCRIPT_WHITELIST = {
+	"PlayerModule",
+	"ChatScript",
+	"BubbleChat",
+	"RbxCharacterSounds",
+	"TacticalUI",
+	"RouterClient",
+	"VoiceManager",
+	"AudioBus",
+	"GamepadNav",
+}
+
+local AC_KEYWORDS = {
+	"Kick",
+	"Ban",
+	"Detected",
+	"Tamper",
+	"Cheat",
+	"Exploit",
+	"Bait",
+}
+
+local function isWhitelistedScript(scriptPath: string): boolean
+	for _, token in ipairs(CORE_SCRIPT_WHITELIST) do
+		if string.find(scriptPath, token, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function hasSuspiciousConstants(fn: (...any) -> ...any): boolean
+	if type(debug) ~= "table" or type(debug.getconstants) ~= "function" then
+		return false
+	end
+	local ok, consts = pcall(debug.getconstants, fn)
+	if not ok or type(consts) ~= "table" then
+		return false
+	end
+	for _, k in pairs(consts) do
+		if type(k) == "string" then
+			for _, kw in ipairs(AC_KEYWORDS) do
+				if string.find(k, kw, 1, true) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function installWatcherGuard()
+	if type(getconnections) ~= "function" then
+		return
+	end
+	local signals: { RBXScriptSignal } = {
+		ScriptContext.Error,
+		LogService.MessageOut,
+		game.DescendantAdded,
+	}
+	for _, sig in ipairs(signals) do
+		local ok, conns = pcall(getconnections, sig)
+		if ok and type(conns) == "table" then
+			for _, conn in ipairs(conns) do
+				local fn = conn.Function
+				local isExec = type(isexecutorclosure) == "function" and pcall(function()
+					return isexecutorclosure(fn)
+				end) and isexecutorclosure(fn)
+				if type(fn) == "function" and not isExec then
+					local scrPath = "?"
+					local okEnv, env = pcall(getfenv, fn)
+					if okEnv and type(env) == "table" and typeof(env.script) == "Instance" then
+						scrPath = env.script:GetFullName()
+					end
+					if (not isWhitelistedScript(scrPath)) and hasSuspiciousConstants(fn) then
+						local disOk = pcall(function()
+							conn:Disable()
+						end)
+						if disOk then
+							table.insert(DISABLED_AC_CONNS, conn)
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
+-- Safe Drawing Helper
+local HAS_DRAWING = type(Drawing) == "table" and type(Drawing.new) == "function"
+local drawNew: any = if HAS_DRAWING then Drawing.new else nil
+
+local function newDrawing(kind: string, props: { [string]: any }): any
+	if not HAS_DRAWING or not drawNew then
+		return nil
+	end
+	local ok, obj = pcall(drawNew, kind)
+	if not ok or not obj then
+		return nil
+	end
+	for k, v in pairs(props) do
+		pcall(function()
+			obj[k] = v
+		end)
+	end
+	return obj
+end
+
+local function removeESPForModel(model: Model)
+	local entry = ESP_POOL[model]
+	if not entry then
+		return
+	end
+	for _, obj in pairs(entry) do
+		pcall(function()
+			obj:Remove()
+		end)
+	end
+	ESP_POOL[model] = nil
+end
+
+local function hideESPForModel(entry: { [string]: any })
+	for _, obj in pairs(entry) do
+		pcall(function()
+			obj.Visible = false
+		end)
+	end
+end
+
+-- No Recoil & All Skins Implementation
+local function deepCopySimple(v: any): any
+	if type(v) ~= "table" then
+		return v
+	end
+	local out = {}
+	for k, val in pairs(v) do
+		out[k] = deepCopySimple(val)
+	end
+	return out
+end
+
+local function safeRequireChild(parent: Instance?, ...: string): any
+	local cur: Instance? = parent
+	for i = 1, select("#", ...) do
+		if not cur then
+			return nil
+		end
+		local name = select(i, ...)
+		cur = cur:FindFirstChild(name)
+	end
+	if cur and cur:IsA("ModuleScript") then
+		local ok, mod = pcall(require, cur)
+		if ok and type(mod) == "table" then
+			return mod
+		end
+	end
+	return nil
+end
+
+local function backupAndSetField(tbl: any, key: string, newVal: any)
+	if type(tbl) ~= "table" or table.isfrozen(tbl) then
+		return
+	end
+	if not recoilBackups.mods[tbl] then
+		recoilBackups.mods[tbl] = {}
+	end
+	if recoilBackups.mods[tbl][key] == nil then
+		recoilBackups.mods[tbl][key] = tbl[key]
+	end
+	tbl[key] = newVal
+end
+
+local function setNoRecoil(enabled: boolean)
+	Config.NoRecoil = enabled
+
+	local Recoil = safeRequireChild(ReplicatedStorage, "Shared", "Logic", "Recoil")
+	local CameraRecoil = safeRequireChild(ReplicatedStorage, "Shared", "Logic", "CameraRecoil")
+	local WeaponConfig = safeRequireChild(ReplicatedStorage, "Shared", "Config", "WeaponConfig")
+	local PlayerScripts = LocalPlayer:FindFirstChild("PlayerScripts")
+	local CameraCtrl = if PlayerScripts then safeRequireChild(PlayerScripts, "Client", "Controllers", "Camera") else nil
+
+	if enabled then
+		if Recoil then
+			backupAndSetField(Recoil, "offset", function()
+				return 0, 0
+			end)
+		end
+		if CameraRecoil then
+			backupAndSetField(CameraRecoil, "offsetAt", function()
+				return 0, 0
+			end)
+			backupAndSetField(CameraRecoil, "kick", function(a1, a2, a3, a4, a5)
+				return {
+					state = a3,
+					pattern = a2,
+					tuning = a1,
+					seed = a4,
+					aimed = a5,
+					pitchPop = 0,
+					yawPop = 0,
+				}
+			end)
+		end
+		if CameraCtrl then
+			backupAndSetField(CameraCtrl, "addRecoil", function() end)
+		end
+
+		if WeaponConfig and type(WeaponConfig.get) == "function" then
+			for _, wId in ipairs(WEAPON_IDS) do
+				local okW, wCfg = pcall(WeaponConfig.get, wId)
+				if okW and type(wCfg) == "table" then
+					if not recoilBackups.weapons[wCfg] then
+						recoilBackups.weapons[wCfg] = {
+							recoil = if type(wCfg.recoil) == "table" then deepCopySimple(wCfg.recoil) else nil,
+							camera = if type(wCfg.camera) == "table" then deepCopySimple(wCfg.camera) else nil,
+						}
+					end
+					if type(wCfg.recoil) == "table" and not table.isfrozen(wCfg.recoil) then
+						wCfg.recoil.plateau = 0
+						wCfg.recoil.sway = 0
+						wCfg.recoil.wander = 0
+						if wCfg.recoil.climb then
+							wCfg.recoil.climb = { 0 }
+						end
+						if wCfg.recoil.lean then
+							wCfg.recoil.lean = { 0 }
+						end
+						if wCfg.recoil.pitchCurve then
+							wCfg.recoil.pitchCurve = { { 0, 0 } }
+						end
+						if wCfg.recoil.yawCurve then
+							wCfg.recoil.yawCurve = { { 0, 0 } }
+						end
+					end
+					if type(wCfg.camera) == "table" and not table.isfrozen(wCfg.camera) then
+						wCfg.camera.pitchFollow = 0
+						wCfg.camera.yawFollow = 0
+						wCfg.camera.pitchMinPop = 0
+						wCfg.camera.pitchMaxPop = 0
+						wCfg.camera.yawMinPop = 0
+						wCfg.camera.yawMaxPop = 0
+						wCfg.camera.adsPitchPop = 0
+						wCfg.camera.adsYawPop = 0
+						if wCfg.camera.pitchPop then
+							wCfg.camera.pitchPop = { { 0, 0 } }
+						end
+						if wCfg.camera.yawPop then
+							wCfg.camera.yawPop = { { 0, 0 } }
+						end
+					end
+				end
+			end
+		end
+	else
+		for tbl, fields in pairs(recoilBackups.mods) do
+			if type(tbl) == "table" and not table.isfrozen(tbl) then
+				for k, orig in pairs(fields) do
+					tbl[k] = orig
+				end
+			end
+		end
+		table.clear(recoilBackups.mods)
+
+		for wCfg, saved in pairs(recoilBackups.weapons) do
+			if type(wCfg) == "table" then
+				if saved.recoil and type(wCfg.recoil) == "table" and not table.isfrozen(wCfg.recoil) then
+					for k, v in pairs(saved.recoil) do
+						wCfg.recoil[k] = deepCopySimple(v)
+					end
+				end
+				if saved.camera and type(wCfg.camera) == "table" and not table.isfrozen(wCfg.camera) then
+					for k, v in pairs(saved.camera) do
+						wCfg.camera[k] = deepCopySimple(v)
+					end
+				end
+			end
+		end
+		table.clear(recoilBackups.weapons)
+	end
+end
+
+local function saveSkinLoadout()
+	if type(writefile) ~= "function" then
+		return
+	end
+	pcall(function()
+		local payload = HttpService:JSONEncode({
+			equipped = skinBypassState.localEquipped,
+			chromas = skinBypassState.localChromas,
+		})
+		writefile(SKIN_SAVE_FILE, payload)
+	end)
+end
+
+local function loadSkinLoadout()
+	if type(readfile) ~= "function" then
+		return
+	end
+	pcall(function()
+		local raw = readfile(SKIN_SAVE_FILE)
+		if type(raw) == "string" and #raw > 2 then
+			local parsed = HttpService:JSONDecode(raw)
+			if type(parsed) == "table" then
+				if type(parsed.equipped) == "table" then
+					for wId, sId in pairs(parsed.equipped) do
+						if type(wId) == "string" and type(sId) == "string" then
+							skinBypassState.localEquipped[wId] = sId
+						end
+					end
+				end
+				if type(parsed.chromas) == "table" then
+					for sId, cName in pairs(parsed.chromas) do
+						if type(sId) == "string" and type(cName) == "string" then
+							skinBypassState.localChromas[sId] = cName
+						end
+					end
+				end
+			end
+		end
+	end)
+end
+
+local function buildSpoofSkinSnapshot(): { [string]: any }
+	return {
+		equipped = table.clone(skinBypassState.localEquipped),
+		chromas = table.clone(skinBypassState.localChromas),
+		loaded = true,
+		saving = false,
+	}
+end
+
+local function fireSignalListeners(remote: Instance?, payload: any)
+	if not remote or not remote:IsA("RemoteEvent") or type(getconnections) ~= "function" then
+		return
+	end
+	local ok, conns = pcall(getconnections, remote.OnClientEvent)
+	if not ok or type(conns) ~= "table" then
+		return
+	end
+	for _, conn in ipairs(conns) do
+		local fn = conn.Function
+		local isExec = type(isexecutorclosure) == "function" and pcall(function()
+			return isexecutorclosure(fn)
+		end) and isexecutorclosure(fn)
+		if type(fn) == "function" and not isExec then
+			pcall(fn, payload)
+		end
+	end
+end
+
+local filterGcFn: any = if type(filtergc) == "function" then filtergc else nil
+
+local function findLiveShopState(): { [string]: any }?
+	if not filterGcFn then
+		return nil
+	end
+	local ok, hits = pcall(filterGcFn, "table", { Keys = { "ownedSkins", "ownedBundles" } })
+	if ok and type(hits) == "table" then
+		for _, tbl in ipairs(hits) do
+			if type(tbl) == "table" and type(tbl.gems) == "number" then
+				return tbl
+			end
+		end
+	end
+	return nil
+end
+
+local function pushSkinSnapshot(snapshot: { [string]: any })
+	local Remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local skinRemote = if Remotes then Remotes:FindFirstChild("SkinState") else nil
+	fireSignalListeners(skinRemote, snapshot)
+
+	local PlayerScripts = LocalPlayer:FindFirstChild("PlayerScripts")
+	local SkinState = if PlayerScripts then safeRequireChild(PlayerScripts, "Client", "Controllers", "SkinState") else nil
+	if SkinState and SkinState.changed and type(SkinState.changed.Fire) == "function" then
+		pcall(function()
+			SkinState.changed:Fire(snapshot)
+		end)
+	end
+end
+
+local function setUnlockAllSkins(enabled: boolean)
+	Config.UnlockAllSkins = enabled
+
+	local Remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local shopRemote = if Remotes then Remotes:FindFirstChild("ShopState") else nil
+	local skinActionRemote = if Remotes then Remotes:FindFirstChild("SkinAction") else nil
+	local PlayerScripts = LocalPlayer:FindFirstChild("PlayerScripts")
+	local SkinState = if PlayerScripts then safeRequireChild(PlayerScripts, "Client", "Controllers", "SkinState") else nil
+	local SkinsData = safeRequireChild(ReplicatedStorage, "Shared", "Config", "SkinsData")
+	local ShopCatalog = safeRequireChild(ReplicatedStorage, "Shared", "Config", "ShopCatalog")
+
+	if enabled then
+		if SkinState and not skinBypassState.origSkinGet and type(SkinState.get) == "function" then
+			skinBypassState.origSkinGet = SkinState.get
+			skinBypassState.origSkinSubscribe = SkinState.subscribe
+
+			local okReal, realSnap = pcall(SkinState.get)
+			if okReal and type(realSnap) == "table" then
+				skinBypassState.realSkinState = deepCopySimple(realSnap)
+				if type(realSnap.equipped) == "table" then
+					for wId, sId in pairs(realSnap.equipped) do
+						if skinBypassState.localEquipped[wId] == nil then
+							skinBypassState.localEquipped[wId] = sId
+						end
+					end
+				end
+				if type(realSnap.chromas) == "table" then
+					for sId, cName in pairs(realSnap.chromas) do
+						if skinBypassState.localChromas[sId] == nil then
+							skinBypassState.localChromas[sId] = cName
+						end
+					end
+				end
+			end
+		end
+
+		loadSkinLoadout()
+
+		if SkinState and not table.isfrozen(SkinState) then
+			SkinState.get = function()
+				return buildSpoofSkinSnapshot()
+			end
+			if type(skinBypassState.origSkinSubscribe) == "function" then
+				local origSub = skinBypassState.origSkinSubscribe
+				SkinState.subscribe = function(cb: (any) -> ())
+					local conn = origSub(cb)
+					if Config.UnlockAllSkins and type(cb) == "function" then
+						pcall(cb, buildSpoofSkinSnapshot())
+					end
+					return conn
+				end
+			end
+		end
+
+		-- Spoof ShopState ownedSkins & ownedBundles in Collection/SkinInventory
+		local liveShop = findLiveShopState()
+		if liveShop and not skinBypassState.realShopState then
+			skinBypassState.realShopState = deepCopySimple(liveShop)
+		end
+
+		local allSkinIds: { string } = {}
+		local allBundleIds: { string } = {}
+		local seenBundles: { [string]: boolean } = {}
+		if SkinsData and type(SkinsData.all) == "table" then
+			for _, skin in ipairs(SkinsData.all) do
+				if type(skin) == "table" and type(skin.id) == "string" then
+					table.insert(allSkinIds, skin.id)
+					if ShopCatalog and type(ShopCatalog.bundleForSkin) == "function" then
+						local okB, b = pcall(ShopCatalog.bundleForSkin, skin.id)
+						if okB and type(b) == "table" and type(b.id) == "string" and not seenBundles[b.id] then
+							seenBundles[b.id] = true
+							table.insert(allBundleIds, b.id)
+						end
+					end
+				end
+			end
+		end
+
+		local spoofShop = if skinBypassState.realShopState then deepCopySimple(skinBypassState.realShopState) else { loaded = true }
+		spoofShop.ownedSkins = allSkinIds
+		spoofShop.ownedBundles = allBundleIds
+		spoofShop.loaded = true
+		fireSignalListeners(shopRemote, spoofShop)
+
+		pushSkinSnapshot(buildSpoofSkinSnapshot())
+
+		-- Intercept SkinAction Equip / SelectChroma locally
+		if (not skinBypassState.hookInstalled) and skinActionRemote and type(hookmetamethod) == "function" and type(newcclosure) == "function" and type(getnamecallmethod) == "function" and type(checkcaller) == "function" then
+			local origNc: ((...any) -> ...any)? = nil
+			origNc = hookmetamethod(game, "__namecall", newcclosure(function(self: any, ...: any)
+				local method = getnamecallmethod()
+				if (not checkcaller()) and Config.UnlockAllSkins and method == "FireServer" and self == skinActionRemote then
+					local action, weaponId, skinId, chroma = ...
+					if action == "Equip" and type(weaponId) == "string" and type(skinId) == "string" then
+						skinBypassState.localEquipped[weaponId] = skinId
+						saveSkinLoadout()
+						task.defer(function()
+							pushSkinSnapshot(buildSpoofSkinSnapshot())
+						end)
+						return nil
+					elseif action == "SelectChroma" and type(skinId) == "string" and type(chroma) == "string" then
+						skinBypassState.localChromas[skinId] = chroma
+						saveSkinLoadout()
+						task.defer(function()
+							pushSkinSnapshot(buildSpoofSkinSnapshot())
+						end)
+						return nil
+					end
+				end
+				if origNc then
+					return origNc(self, ...)
+				end
+				return nil
+			end))
+			skinBypassState.origNamecall = origNc
+			skinBypassState.hookInstalled = true
+		end
+	else
+		if skinBypassState.hookInstalled and skinBypassState.origNamecall and type(hookmetamethod) == "function" then
+			pcall(hookmetamethod, game, "__namecall", skinBypassState.origNamecall)
+			skinBypassState.hookInstalled = false
+			skinBypassState.origNamecall = nil
+		end
+
+		if SkinState and not table.isfrozen(SkinState) then
+			if skinBypassState.origSkinGet then
+				SkinState.get = skinBypassState.origSkinGet
+				skinBypassState.origSkinGet = nil
+			end
+			if skinBypassState.origSkinSubscribe then
+				SkinState.subscribe = skinBypassState.origSkinSubscribe
+				skinBypassState.origSkinSubscribe = nil
+			end
+		end
+
+		if skinBypassState.realShopState then
+			fireSignalListeners(shopRemote, deepCopySimple(skinBypassState.realShopState))
+		end
+		if skinBypassState.realSkinState then
+			pushSkinSnapshot(deepCopySimple(skinBypassState.realSkinState))
+		end
+		if skinActionRemote and skinActionRemote:IsA("RemoteEvent") then
+			pcall(function()
+				skinActionRemote:FireServer("Sync")
+			end)
+		end
+	end
+end
+
+-- Idempotent Cleanup
+local function cleanup()
+	if cleaned then
+		return
+	end
+	cleaned = true
+	genv[CLEANUP_KEY] = nil
+
+	pcall(setNoRecoil, false)
+	pcall(setUnlockAllSkins, false)
+
+	pcall(function()
+		RunService:UnbindFromRenderStep(AIM_BIND_NAME)
+	end)
+
+	for _, conn in ipairs(CONNECTIONS) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	table.clear(CONNECTIONS)
+
+	for _, conn in ipairs(DISABLED_AC_CONNS) do
+		pcall(function()
+			conn:Enable()
+		end)
+	end
+	table.clear(DISABLED_AC_CONNS)
+
+	for model, _ in pairs(ESP_POOL) do
+		removeESPForModel(model)
+	end
+
+	if FOVCircle then
+		pcall(function()
+			FOVCircle:Remove()
+		end)
+		FOVCircle = nil
+	end
+
+	if MainGui then
+		pcall(function()
+			MainGui:Destroy()
+		end)
+		MainGui = nil
+	end
+
+	if ModAlertGui then
+		pcall(function()
+			ModAlertGui:Destroy()
+		end)
+		ModAlertGui = nil
+	end
+end
+
+genv[CLEANUP_KEY] = cleanup
+
+-- UI Parent Helper
+local function getGuiParent(): Instance
+	if type(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and typeof(hui) == "Instance" then
+			return hui
+		end
+	end
+	return CoreGui
+end
+
+-- Key / Input Formatting & Check
+local function inputToString(inp: any): string
+	if typeof(inp) == "EnumItem" then
+		if inp == Enum.UserInputType.MouseButton2 then
+			return "RMB"
+		elseif inp == Enum.UserInputType.MouseButton1 then
+			return "LMB"
+		elseif inp == Enum.UserInputType.MouseButton3 then
+			return "MMB"
+		end
+		return inp.Name
+	end
+	return tostring(inp)
+end
+
+local function isInputHeld(inp: any): boolean
+	if typeof(inp) ~= "EnumItem" then
+		return false
+	end
+	if inp.EnumType == Enum.UserInputType then
+		return UserInputService:IsMouseButtonPressed(inp :: Enum.UserInputType)
+	elseif inp.EnumType == Enum.KeyCode then
+		return UserInputService:IsKeyDown(inp :: Enum.KeyCode)
+	end
+	return false
+end
+
+-- Moderator Detector UI (maxoneluzv)
+local function showModeratorAlert(modPlayer: Player)
+	if cleaned then
+		return
+	end
+	if DISMISSED_MODS[modPlayer.UserId] then
+		return
+	end
+	if ModAlertGui then
+		pcall(function()
+			ModAlertGui:Destroy()
+		end)
+		ModAlertGui = nil
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "FC_ModAlert"
+	gui.ResetOnSpawn = false
+	gui.DisplayOrder = 999999
+	gui.IgnoreGuiInset = true
+	gui.Parent = getGuiParent()
+	ModAlertGui = gui
+
+	local modal = Instance.new("Frame")
+	modal.Size = UDim2.fromOffset(370, 152)
+	modal.Position = UDim2.new(0.5, -185, 0.16, 0)
+	modal.BackgroundColor3 = Colors.Bg
+	modal.BorderSizePixel = 0
+	modal.Parent = gui
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Colors.Accent
+	stroke.Thickness = 1.5
+	stroke.Parent = modal
+
+	local topLine = Instance.new("Frame")
+	topLine.Size = UDim2.new(1, 0, 0, 3)
+	topLine.BackgroundColor3 = Colors.Accent
+	topLine.BorderSizePixel = 0
+	topLine.Parent = modal
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -24, 0, 28)
+	title.Position = UDim2.fromOffset(12, 10)
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 14
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.TextColor3 = Colors.Accent
+	title.Text = "MODERATOR DETECTED"
+	title.Parent = modal
+
+	local body = Instance.new("TextLabel")
+	body.Size = UDim2.new(1, -24, 0, 48)
+	body.Position = UDim2.fromOffset(12, 40)
+	body.BackgroundTransparency = 1
+	body.Font = Enum.Font.Gotham
+	body.TextSize = 13
+	body.TextWrapped = true
+	body.TextXAlignment = Enum.TextXAlignment.Left
+	body.TextYAlignment = Enum.TextYAlignment.Top
+	body.TextColor3 = Colors.Text
+	body.Text = string.format("모더 '%s' 이(가) 감지되었습니다.\n게임에서 나가시겠습니까?", modPlayer.Name)
+	body.Parent = modal
+
+	local yesBtn = Instance.new("TextButton")
+	yesBtn.Size = UDim2.fromOffset(162, 34)
+	yesBtn.Position = UDim2.fromOffset(14, 104)
+	yesBtn.BackgroundColor3 = Colors.Accent
+	yesBtn.BorderSizePixel = 0
+	yesBtn.Font = Enum.Font.GothamBold
+	yesBtn.TextSize = 13
+	yesBtn.TextColor3 = Colors.Text
+	yesBtn.Text = "YES (나가기)"
+	yesBtn.Parent = modal
+
+	local noBtn = Instance.new("TextButton")
+	noBtn.Size = UDim2.fromOffset(162, 34)
+	noBtn.Position = UDim2.fromOffset(194, 104)
+	noBtn.BackgroundColor3 = Colors.Card
+	noBtn.BorderSizePixel = 0
+	noBtn.Font = Enum.Font.GothamBold
+	noBtn.TextSize = 13
+	noBtn.TextColor3 = Colors.Text
+	noBtn.Text = "NO (계속 진행)"
+	noBtn.Parent = modal
+
+	local noStroke = Instance.new("UIStroke")
+	noStroke.Color = Colors.Border
+	noStroke.Thickness = 1
+	noStroke.Parent = noBtn
+
+	trackConn(yesBtn.MouseButton1Click:Connect(function()
+		pcall(function()
+			LocalPlayer:Kick("Moderator detected: " .. modPlayer.Name)
+		end)
+	end))
+
+	trackConn(noBtn.MouseButton1Click:Connect(function()
+		DISMISSED_MODS[modPlayer.UserId] = true
+		if ModAlertGui then
+			pcall(function()
+				ModAlertGui:Destroy()
+			end)
+			ModAlertGui = nil
+		end
+	end))
+end
+
+local function checkModeratorPlayer(plr: Player)
+	if plr == LocalPlayer then
+		return
+	end
+	local nameLower = string.lower(plr.Name)
+	local dispLower = string.lower(plr.DisplayName)
+	if nameLower == MOD_NAME_TARGET or dispLower == MOD_NAME_TARGET then
+		showModeratorAlert(plr)
+	end
+end
+
+-- Build Valorant External Style UI
+local waitingForBind: ((EnumItem) -> ())? = nil
+local menuHintLabel: TextLabel? = nil
+
+local function buildUI()
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "FC_ValorantExternal"
+	gui.ResetOnSpawn = false
+	gui.DisplayOrder = 100000
+	gui.IgnoreGuiInset = true
+	gui.Parent = getGuiParent()
+	MainGui = gui
+
+	local root = Instance.new("Frame")
+	root.Name = "Root"
+	root.Size = UDim2.fromOffset(540, 500)
+	root.Position = UDim2.new(0.5, -270, 0.5, -250)
+	root.BackgroundColor3 = Colors.Bg
+	root.BorderSizePixel = 0
+	root.Visible = Config.MenuOpen
+	root.Parent = gui
+	RootFrame = root
+
+	local rootStroke = Instance.new("UIStroke")
+	rootStroke.Color = Colors.Border
+	rootStroke.Thickness = 1
+	rootStroke.Parent = root
+
+	local topAccent = Instance.new("Frame")
+	topAccent.Size = UDim2.new(1, 0, 0, 2)
+	topAccent.BackgroundColor3 = Colors.Accent
+	topAccent.BorderSizePixel = 0
+	topAccent.Parent = root
+
+	-- Header
+	local header = Instance.new("Frame")
+	header.Size = UDim2.new(1, 0, 0, 38)
+	header.Position = UDim2.fromOffset(0, 2)
+	header.BackgroundColor3 = Colors.Surface
+	header.BorderSizePixel = 0
+	header.Parent = root
+
+	local headerLine = Instance.new("Frame")
+	headerLine.Size = UDim2.new(1, 0, 0, 1)
+	headerLine.Position = UDim2.new(0, 0, 1, -1)
+	headerLine.BackgroundColor3 = Colors.Border
+	headerLine.BorderSizePixel = 0
+	headerLine.Parent = header
+
+	local badge = Instance.new("TextLabel")
+	badge.Size = UDim2.fromOffset(34, 18)
+	badge.Position = UDim2.fromOffset(12, 10)
+	badge.BackgroundColor3 = Colors.Accent
+	badge.BorderSizePixel = 0
+	badge.Font = Enum.Font.GothamBold
+	badge.TextSize = 11
+	badge.TextColor3 = Colors.Text
+	badge.Text = "VAL"
+	badge.Parent = header
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.fromOffset(240, 38)
+	title.Position = UDim2.fromOffset(54, 0)
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 13
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.TextColor3 = Colors.Text
+	title.Text = "FEARLESS // EXTERNAL"
+	title.Parent = header
+
+	local hint = Instance.new("TextLabel")
+	hint.Size = UDim2.fromOffset(140, 38)
+	hint.Position = UDim2.new(1, -152, 0, 0)
+	hint.BackgroundTransparency = 1
+	hint.Font = Enum.Font.Code
+	hint.TextSize = 11
+	hint.TextXAlignment = Enum.TextXAlignment.Right
+	hint.TextColor3 = Colors.Muted
+	hint.Text = "[" .. inputToString(Config.MenuKey) .. "]"
+	hint.Parent = header
+	menuHintLabel = hint
+
+	-- Dragging
+	local dragging = false
+	local dragStart: Vector3? = nil
+	local startPos: UDim2? = nil
+
+	trackConn(header.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = true
+			dragStart = input.Position
+			startPos = root.Position
+		end
+	end))
+
+	trackConn(UserInputService.InputChanged:Connect(function(input)
+		if dragging and dragStart and startPos and input.UserInputType == Enum.UserInputType.MouseMovement then
+			local delta = input.Position - dragStart
+			root.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end))
+
+	trackConn(UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = false
+		end
+	end))
+
+	-- Left Sidebar Tabs
+	local sidebar = Instance.new("Frame")
+	sidebar.Size = UDim2.new(0, 122, 1, -40)
+	sidebar.Position = UDim2.fromOffset(0, 40)
+	sidebar.BackgroundColor3 = Colors.Surface
+	sidebar.BorderSizePixel = 0
+	sidebar.Parent = root
+
+	local sideDivider = Instance.new("Frame")
+	sideDivider.Size = UDim2.new(0, 1, 1, 0)
+	sideDivider.Position = UDim2.new(1, -1, 0, 0)
+	sideDivider.BackgroundColor3 = Colors.Border
+	sideDivider.BorderSizePixel = 0
+	sideDivider.Parent = sidebar
+
+	local contentArea = Instance.new("Frame")
+	contentArea.Size = UDim2.new(1, -122, 1, -40)
+	contentArea.Position = UDim2.fromOffset(122, 40)
+	contentArea.BackgroundColor3 = Colors.Bg
+	contentArea.BorderSizePixel = 0
+	contentArea.Parent = root
+
+	local tabNames = { "Main", "ESP", "Misc", "Config" }
+	local tabPages: { [string]: ScrollingFrame } = {}
+	local tabButtons: { [string]: { btn: TextButton, bar: Frame } } = {}
+
+	local function selectTab(name: string)
+		Config.ActiveTab = name
+		for _, tName in ipairs(tabNames) do
+			local page = tabPages[tName]
+			local info = tabButtons[tName]
+			local active = (tName == name)
+			if page then
+				page.Visible = active
+			end
+			if info then
+				info.btn.BackgroundColor3 = if active then Colors.Card else Colors.Surface
+				info.btn.TextColor3 = if active then Colors.Text else Colors.Muted
+				info.bar.Visible = active
+			end
+		end
+	end
+
+	for idx, tName in ipairs(tabNames) do
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1, -1, 0, 38)
+		btn.Position = UDim2.fromOffset(0, 10 + (idx - 1) * 40)
+		btn.BackgroundColor3 = Colors.Surface
+		btn.BorderSizePixel = 0
+		btn.Font = Enum.Font.GothamBold
+		btn.TextSize = 12
+		btn.TextXAlignment = Enum.TextXAlignment.Left
+		btn.TextColor3 = Colors.Muted
+		btn.Text = "   " .. string.upper(tName)
+		btn.Parent = sidebar
+
+		local bar = Instance.new("Frame")
+		bar.Size = UDim2.new(0, 3, 1, 0)
+		bar.BackgroundColor3 = Colors.Accent
+		bar.BorderSizePixel = 0
+		bar.Visible = false
+		bar.Parent = btn
+
+		local page = Instance.new("ScrollingFrame")
+		page.Size = UDim2.new(1, -20, 1, -20)
+		page.Position = UDim2.fromOffset(10, 10)
+		page.BackgroundTransparency = 1
+		page.BorderSizePixel = 0
+		page.ScrollBarThickness = 3
+		page.ScrollBarImageColor3 = Colors.Accent
+		page.CanvasSize = UDim2.fromOffset(0, 0)
+		page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		page.Visible = false
+		page.Parent = contentArea
+
+		local layout = Instance.new("UIListLayout")
+		layout.Padding = UDim.new(0, 6)
+		layout.SortOrder = Enum.SortOrder.LayoutOrder
+		layout.Parent = page
+
+		tabButtons[tName] = { btn = btn, bar = bar }
+		tabPages[tName] = page
+
+		trackConn(btn.MouseButton1Click:Connect(function()
+			selectTab(tName)
+		end))
+	end
+
+	-- Widget Builders
+	local function addSection(parent: Instance, label: string, order: number)
+		local sec = Instance.new("TextLabel")
+		sec.Size = UDim2.new(1, -4, 0, 20)
+		sec.BackgroundTransparency = 1
+		sec.Font = Enum.Font.GothamBold
+		sec.TextSize = 11
+		sec.TextXAlignment = Enum.TextXAlignment.Left
+		sec.TextColor3 = Colors.Accent
+		sec.Text = string.upper(label)
+		sec.LayoutOrder = order
+		sec.Parent = parent
+	end
+
+	local function addInfoRow(parent: Instance, label: string, valueText: string, order: number)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, -4, 0, 30)
+		row.BackgroundColor3 = Colors.Surface
+		row.BorderSizePixel = 0
+		row.LayoutOrder = order
+		row.Parent = parent
+
+		local s = Instance.new("UIStroke")
+		s.Color = Colors.Border
+		s.Thickness = 1
+		s.Parent = row
+
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(0.55, 0, 1, 0)
+		lbl.Position = UDim2.fromOffset(10, 0)
+		lbl.BackgroundTransparency = 1
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 12
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.TextColor3 = Colors.Muted
+		lbl.Text = label
+		lbl.Parent = row
+
+		local val = Instance.new("TextLabel")
+		val.Size = UDim2.new(0.42, -10, 1, 0)
+		val.Position = UDim2.new(0.58, 0, 0, 0)
+		val.BackgroundTransparency = 1
+		val.Font = Enum.Font.Code
+		val.TextSize = 11
+		val.TextXAlignment = Enum.TextXAlignment.Right
+		val.TextColor3 = Colors.Ally
+		val.Text = valueText
+		val.Parent = row
+	end
+
+	local function addToggle(parent: Instance, label: string, initial: boolean, order: number, onChange: (boolean) -> ())
+		local row = Instance.new("TextButton")
+		row.Size = UDim2.new(1, -4, 0, 34)
+		row.BackgroundColor3 = Colors.Card
+		row.BorderSizePixel = 0
+		row.Text = ""
+		row.AutoButtonColor = false
+		row.LayoutOrder = order
+		row.Parent = parent
+
+		local s = Instance.new("UIStroke")
+		s.Color = Colors.Border
+		s.Thickness = 1
+		s.Parent = row
+
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, -60, 1, 0)
+		lbl.Position = UDim2.fromOffset(10, 0)
+		lbl.BackgroundTransparency = 1
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 12
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.TextColor3 = Colors.Text
+		lbl.Text = label
+		lbl.Parent = row
+
+		local box = Instance.new("Frame")
+		box.Size = UDim2.fromOffset(32, 16)
+		box.Position = UDim2.new(1, -42, 0.5, -8)
+		box.BackgroundColor3 = if initial then Colors.Accent else Colors.Surface
+		box.BorderSizePixel = 0
+		box.Parent = row
+
+		local boxStroke = Instance.new("UIStroke")
+		boxStroke.Color = if initial then Colors.Accent else Colors.Border
+		boxStroke.Thickness = 1
+		boxStroke.Parent = box
+
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.fromOffset(12, 12)
+		knob.Position = if initial then UDim2.fromOffset(18, 2) else UDim2.fromOffset(2, 2)
+		knob.BackgroundColor3 = Colors.Text
+		knob.BorderSizePixel = 0
+		knob.Parent = box
+
+		local state = initial
+		trackConn(row.MouseButton1Click:Connect(function()
+			state = not state
+			box.BackgroundColor3 = if state then Colors.Accent else Colors.Surface
+			boxStroke.Color = if state then Colors.Accent else Colors.Border
+			knob.Position = if state then UDim2.fromOffset(18, 2) else UDim2.fromOffset(2, 2)
+			onChange(state)
+		end))
+	end
+
+	local function addSlider(
+		parent: Instance,
+		label: string,
+		minVal: number,
+		maxVal: number,
+		initial: number,
+		order: number,
+		onChange: (number) -> ()
+	)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, -4, 0, 48)
+		row.BackgroundColor3 = Colors.Card
+		row.BorderSizePixel = 0
+		row.LayoutOrder = order
+		row.Parent = parent
+
+		local s = Instance.new("UIStroke")
+		s.Color = Colors.Border
+		s.Thickness = 1
+		s.Parent = row
+
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(0.65, 0, 0, 22)
+		lbl.Position = UDim2.fromOffset(10, 4)
+		lbl.BackgroundTransparency = 1
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 12
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.TextColor3 = Colors.Text
+		lbl.Text = label
+		lbl.Parent = row
+
+		local valLbl = Instance.new("TextLabel")
+		valLbl.Size = UDim2.new(0.35, -10, 0, 22)
+		valLbl.Position = UDim2.new(0.65, 0, 0, 4)
+		valLbl.BackgroundTransparency = 1
+		valLbl.Font = Enum.Font.Code
+		valLbl.TextSize = 12
+		valLbl.TextXAlignment = Enum.TextXAlignment.Right
+		valLbl.TextColor3 = Colors.Accent
+		valLbl.Text = tostring(initial)
+		valLbl.Parent = row
+
+		local track = Instance.new("TextButton")
+		track.Size = UDim2.new(1, -20, 0, 8)
+		track.Position = UDim2.fromOffset(10, 31)
+		track.BackgroundColor3 = Colors.Surface
+		track.BorderSizePixel = 0
+		track.Text = ""
+		track.AutoButtonColor = false
+		track.Parent = row
+
+		local tStroke = Instance.new("UIStroke")
+		tStroke.Color = Colors.Border
+		tStroke.Thickness = 1
+		tStroke.Parent = track
+
+		local fill = Instance.new("Frame")
+		local initFrac = math.clamp((initial - minVal) / (maxVal - minVal), 0, 1)
+		fill.Size = UDim2.new(initFrac, 0, 1, 0)
+		fill.BackgroundColor3 = Colors.Accent
+		fill.BorderSizePixel = 0
+		fill.Parent = track
+
+		local sliding = false
+		local function updateFromX(mouseX: number)
+			local absPos = track.AbsolutePosition.X
+			local absSize = math.max(1, track.AbsoluteSize.X)
+			local frac = math.clamp((mouseX - absPos) / absSize, 0, 1)
+			local value = math.round(minVal + (maxVal - minVal) * frac)
+			fill.Size = UDim2.new((value - minVal) / (maxVal - minVal), 0, 1, 0)
+			valLbl.Text = tostring(value)
+			onChange(value)
+		end
+
+		trackConn(track.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then
+				sliding = true
+				updateFromX(input.Position.X)
+			end
+		end))
+
+		trackConn(UserInputService.InputChanged:Connect(function(input)
+			if sliding and input.UserInputType == Enum.UserInputType.MouseMovement then
+				updateFromX(input.Position.X)
+			end
+		end))
+
+		trackConn(UserInputService.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then
+				sliding = false
+			end
+		end))
+	end
+
+	local function addCycle(parent: Instance, label: string, options: { string }, initialIdx: number, order: number, onChange: (string) -> ())
+		local row = Instance.new("TextButton")
+		row.Size = UDim2.new(1, -4, 0, 34)
+		row.BackgroundColor3 = Colors.Card
+		row.BorderSizePixel = 0
+		row.Text = ""
+		row.AutoButtonColor = false
+		row.LayoutOrder = order
+		row.Parent = parent
+
+		local s = Instance.new("UIStroke")
+		s.Color = Colors.Border
+		s.Thickness = 1
+		s.Parent = row
+
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(0.6, 0, 1, 0)
+		lbl.Position = UDim2.fromOffset(10, 0)
+		lbl.BackgroundTransparency = 1
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 12
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.TextColor3 = Colors.Text
+		lbl.Text = label
+		lbl.Parent = row
+
+		local pill = Instance.new("TextLabel")
+		pill.Size = UDim2.fromOffset(96, 22)
+		pill.Position = UDim2.new(1, -106, 0.5, -11)
+		pill.BackgroundColor3 = Colors.Surface
+		pill.BorderSizePixel = 0
+		pill.Font = Enum.Font.Code
+		pill.TextSize = 11
+		pill.TextColor3 = Colors.Accent
+		pill.Text = options[initialIdx]
+		pill.Parent = row
+
+		local pStroke = Instance.new("UIStroke")
+		pStroke.Color = Colors.Border
+		pStroke.Thickness = 1
+		pStroke.Parent = pill
+
+		local idx = initialIdx
+		trackConn(row.MouseButton1Click:Connect(function()
+			idx = (idx % #options) + 1
+			pill.Text = options[idx]
+			onChange(options[idx])
+		end))
+	end
+
+	local function addKeybind(parent: Instance, label: string, initialKey: any, allowMouse: boolean, order: number, onChange: (EnumItem) -> ())
+		local row = Instance.new("TextButton")
+		row.Size = UDim2.new(1, -4, 0, 34)
+		row.BackgroundColor3 = Colors.Card
+		row.BorderSizePixel = 0
+		row.Text = ""
+		row.AutoButtonColor = false
+		row.LayoutOrder = order
+		row.Parent = parent
+
+		local s = Instance.new("UIStroke")
+		s.Color = Colors.Border
+		s.Thickness = 1
+		s.Parent = row
+
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(0.6, 0, 1, 0)
+		lbl.Position = UDim2.fromOffset(10, 0)
+		lbl.BackgroundTransparency = 1
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 12
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.TextColor3 = Colors.Text
+		lbl.Text = label
+		lbl.Parent = row
+
+		local pill = Instance.new("TextLabel")
+		pill.Size = UDim2.fromOffset(96, 22)
+		pill.Position = UDim2.new(1, -106, 0.5, -11)
+		pill.BackgroundColor3 = Colors.Surface
+		pill.BorderSizePixel = 0
+		pill.Font = Enum.Font.Code
+		pill.TextSize = 11
+		pill.TextColor3 = Colors.Text
+		pill.Text = "[" .. inputToString(initialKey) .. "]"
+		pill.Parent = row
+
+		local pStroke = Instance.new("UIStroke")
+		pStroke.Color = Colors.Border
+		pStroke.Thickness = 1
+		pStroke.Parent = pill
+
+		trackConn(row.MouseButton1Click:Connect(function()
+			pill.Text = "[...]"
+			pill.TextColor3 = Colors.Accent
+			waitingForBind = function(newItem: EnumItem)
+				if (not allowMouse) and newItem.EnumType == Enum.UserInputType then
+					return
+				end
+				pill.Text = "[" .. inputToString(newItem) .. "]"
+				pill.TextColor3 = Colors.Text
+				onChange(newItem)
+				waitingForBind = nil
+			end
+		end))
+	end
+
+	-- MAIN TAB
+	local mainPage = tabPages.Main
+	addSection(mainPage, "AIMBOT", 1)
+	addToggle(mainPage, "Aimbot Enabled", Config.AimbotEnabled, 2, function(v)
+		Config.AimbotEnabled = v
+	end)
+	addCycle(mainPage, "Aim Mode", { "Camera", "Mouse" }, 1, 3, function(v)
+		Config.AimMode = v
+	end)
+	addKeybind(mainPage, "Aim Key (Hold)", Config.AimKey, true, 4, function(item)
+		Config.AimKey = item
+	end)
+	addCycle(mainPage, "Target Part", { "Head", "Body" }, 1, 5, function(v)
+		Config.AimTargetPart = v
+	end)
+	addSlider(mainPage, "Smoothness (High = Fast)", 1, 100, Config.Smoothness, 6, function(v)
+		Config.Smoothness = v
+	end)
+	addToggle(mainPage, "Show FOV Circle", Config.ShowFOV, 7, function(v)
+		Config.ShowFOV = v
+	end)
+	addSlider(mainPage, "FOV Radius", 20, 400, Config.FOVRadius, 8, function(v)
+		Config.FOVRadius = v
+	end)
+	addToggle(mainPage, "Wall Check (Anti-WallTrack)", Config.AimWallCheck, 9, function(v)
+		Config.AimWallCheck = v
+	end)
+	addInfoRow(mainPage, "Team Check", "AUTO (ENEMY ONLY)", 10)
+
+	-- ESP TAB
+	local espPage = tabPages.ESP
+	addSection(espPage, "ESP SETTINGS", 1)
+	addToggle(espPage, "ESP Enabled", Config.ESPEnabled, 2, function(v)
+		Config.ESPEnabled = v
+	end)
+	addToggle(espPage, "Team Check (Enemy Only)", Config.ESPTeamCheck, 3, function(v)
+		Config.ESPTeamCheck = v
+	end)
+	addSection(espPage, "ESP ELEMENTS", 4)
+	addToggle(espPage, "Line (선)", Config.ESPLine, 5, function(v)
+		Config.ESPLine = v
+	end)
+	addToggle(espPage, "Box (박스)", Config.ESPBox, 6, function(v)
+		Config.ESPBox = v
+	end)
+	addToggle(espPage, "Agent Name (요원이름)", Config.ESPAgent, 7, function(v)
+		Config.ESPAgent = v
+	end)
+	addToggle(espPage, "Health (체력)", Config.ESPHealth, 8, function(v)
+		Config.ESPHealth = v
+	end)
+
+	-- MISC TAB
+	local miscPage = tabPages.Misc
+	addSection(miscPage, "WEAPON", 1)
+	addToggle(miscPage, "No Recoil (무반동)", Config.NoRecoil, 2, function(v)
+		setNoRecoil(v)
+	end)
+	addSection(miscPage, "COSMETICS (CLIENT-SIDE)", 3)
+	addToggle(miscPage, "Unlock All Skins (올스킨)", Config.UnlockAllSkins, 4, function(v)
+		setUnlockAllSkins(v)
+	end)
+	addInfoRow(miscPage, "Skin Scope", "CLIENT ONLY (43 SKINS)", 5)
+
+	-- CONFIG TAB
+	local cfgPage = tabPages.Config
+	addSection(cfgPage, "MENU & SYSTEM", 1)
+	addKeybind(cfgPage, "Menu Keybind", Config.MenuKey, false, 2, function(item)
+		Config.MenuKey = item :: Enum.KeyCode
+		if menuHintLabel then
+			menuHintLabel.Text = "[" .. inputToString(Config.MenuKey) .. "]"
+		end
+	end)
+
+	local unloadBtn = Instance.new("TextButton")
+	unloadBtn.Size = UDim2.new(1, -4, 0, 36)
+	unloadBtn.BackgroundColor3 = Colors.AccentDim
+	unloadBtn.BorderSizePixel = 0
+	unloadBtn.Font = Enum.Font.GothamBold
+	unloadBtn.TextSize = 12
+	unloadBtn.TextColor3 = Colors.Text
+	unloadBtn.Text = "UNLOAD SCRIPT"
+	unloadBtn.LayoutOrder = 3
+	unloadBtn.Parent = cfgPage
+
+	local uStroke = Instance.new("UIStroke")
+	uStroke.Color = Colors.Accent
+	uStroke.Thickness = 1
+	uStroke.Parent = unloadBtn
+
+	trackConn(unloadBtn.MouseButton1Click:Connect(function()
+		cleanup()
+	end))
+
+	selectTab(Config.ActiveTab)
+
+	-- Menu Toggle & Keybind Capture
+	trackConn(UserInputService.InputBegan:Connect(function(input, _gameProcessed)
+		if waitingForBind then
+			if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode ~= Enum.KeyCode.Unknown then
+				waitingForBind(input.KeyCode)
+			elseif
+				input.UserInputType == Enum.UserInputType.MouseButton1
+				or input.UserInputType == Enum.UserInputType.MouseButton2
+				or input.UserInputType == Enum.UserInputType.MouseButton3
+			then
+				waitingForBind(input.UserInputType)
+			end
+			return
+		end
+
+		if (not UserInputService:GetFocusedTextBox()) and input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode == Config.MenuKey then
+			Config.MenuOpen = not Config.MenuOpen
+			root.Visible = Config.MenuOpen
+		end
+	end))
+end
+
+-- Target Gathering (Players + Workspace.Dummies)
+type TargetEntry = {
+	model: Model,
+	player: Player?,
+	isEnemy: boolean,
+	agentName: string,
+	head: BasePart,
+	hrp: BasePart,
+	humanoid: Humanoid,
+}
+
+local function gatherTargets(): { TargetEntry }
+	local list: { TargetEntry } = {}
+	local seenModels: { [Model]: boolean } = {}
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer then
+			local char = plr.Character
+			if char and char:IsDescendantOf(Workspace) then
+				local side = getPlayerSide(plr)
+				if side ~= "Observers" then
+					local hum = char:FindFirstChildOfClass("Humanoid")
+					local hrp = char:FindFirstChild("HumanoidRootPart")
+					local head = char:FindFirstChild("Head") or hrp
+					if hum and hum.Health > 0 and hrp and hrp:IsA("BasePart") and head and head:IsA("BasePart") then
+						seenModels[char] = true
+						table.insert(list, {
+							model = char,
+							player = plr,
+							isEnemy = isEnemyPlayer(plr),
+							agentName = getAgentDisplayName(plr),
+							head = head,
+							hrp = hrp,
+							humanoid = hum,
+						})
+					end
+				end
+			end
+		end
+	end
+
+	local dummies = Workspace:FindFirstChild("Dummies")
+	if dummies then
+		for _, child in ipairs(dummies:GetChildren()) do
+			if child:IsA("Model") and not seenModels[child] then
+				local hum = child:FindFirstChildOfClass("Humanoid")
+				local hrp = child:FindFirstChild("HumanoidRootPart") or child.PrimaryPart
+				local head = child:FindFirstChild("Head") or hrp
+				if hum and hum.Health > 0 and hrp and hrp:IsA("BasePart") and head and head:IsA("BasePart") then
+					table.insert(list, {
+						model = child,
+						player = nil,
+						isEnemy = true,
+						agentName = "DUMMY",
+						head = head,
+						hrp = hrp,
+						humanoid = hum,
+					})
+				end
+			end
+		end
+	end
+
+	return list
+end
+
+local function isPartVisible(camera: Camera, targetPart: BasePart, targetModel: Model): boolean
+	local origin = camera.CFrame.Position
+	local dest = targetPart.Position
+	local ignore: { Instance } = { camera }
+	if LocalPlayer.Character then
+		table.insert(ignore, LocalPlayer.Character)
+	end
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.IgnoreWater = true
+
+	local curOrigin = origin
+	for _ = 1, 6 do
+		params.FilterDescendantsInstances = ignore
+		local dir = dest - curOrigin
+		if dir.Magnitude < 0.05 then
+			return true
+		end
+		local result = Workspace:Raycast(curOrigin, dir, params)
+		if not result then
+			return true
+		end
+		local hit = result.Instance
+		if hit:IsDescendantOf(targetModel) then
+			return true
+		end
+		if (not hit.CanCollide) or hit.Transparency >= 0.85 or hit:FindFirstAncestorOfClass("Accessory") then
+			table.insert(ignore, hit)
+			curOrigin = result.Position + dir.Unit * 0.05
+		else
+			return false
+		end
+	end
+	return false
+end
+
+local function isLocalPlayerAlive(): boolean
+	local char = LocalPlayer.Character
+	if not char then
+		return false
+	end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	return hum ~= nil and hum.Health > 0
+end
+
+local function isCursorOverMenu(): boolean
+	if (not Config.MenuOpen) or (not RootFrame) or (not RootFrame.Visible) then
+		return false
+	end
+	local pos = UserInputService:GetMouseLocation()
+	local absPos = RootFrame.AbsolutePosition
+	local absSize = RootFrame.AbsoluteSize
+	return pos.X >= absPos.X
+		and pos.X <= absPos.X + absSize.X
+		and pos.Y >= absPos.Y
+		and pos.Y <= absPos.Y + absSize.Y
+end
+
+-- ESP Pool Management
+local function getOrCreateESP(model: Model): { [string]: any }?
+	if not HAS_DRAWING then
+		return nil
+	end
+	local existing = ESP_POOL[model]
+	if existing then
+		return existing
+	end
+	local entry = {
+		lineOutline = newDrawing("Line", { Thickness = 3, Color = Colors.Black, Transparency = 0.85, Visible = false }),
+		line = newDrawing("Line", { Thickness = 1.5, Color = Colors.Enemy, Transparency = 1, Visible = false }),
+		boxOutline = newDrawing("Square", { Thickness = 3, Color = Colors.Black, Filled = false, Transparency = 0.85, Visible = false }),
+		box = newDrawing("Square", { Thickness = 1.5, Color = Colors.Enemy, Filled = false, Transparency = 1, Visible = false }),
+		agentText = newDrawing("Text", { Size = 13, Center = true, Outline = true, Color = Colors.Text, Transparency = 1, Visible = false }),
+		healthBg = newDrawing("Square", { Thickness = 1, Color = Colors.Black, Filled = true, Transparency = 0.65, Visible = false }),
+		healthFill = newDrawing("Square", { Thickness = 1, Color = Colors.HealthHigh, Filled = true, Transparency = 1, Visible = false }),
+		healthText = newDrawing("Text", { Size = 11, Center = false, Outline = true, Color = Colors.Text, Transparency = 1, Visible = false }),
+	}
+	ESP_POOL[model] = entry
+	return entry
+end
+
+-- Main Render Loop
+local function startLoop()
+	if HAS_DRAWING then
+		FOVCircle = newDrawing("Circle", {
+			Thickness = 1.25,
+			Color = Colors.Accent,
+			Filled = false,
+			Transparency = 0.85,
+			Radius = Config.FOVRadius,
+			Visible = false,
+		})
+	end
+
+	local jitterPhase = 0
+	local remX = 0
+	local remY = 0
+	local latestTargets: { TargetEntry } = {}
+
+	trackConn(RunService.RenderStepped:Connect(function(_dt: number)
+		if cleaned then
+			return
+		end
+
+		pcall(function()
+			local camera = Workspace.CurrentCamera
+			if not camera then
+				return
+			end
+
+			local vp = camera.ViewportSize
+			local center = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+
+			-- Update FOV Circle (no NumSides per Real Drawing spec)
+			if FOVCircle then
+				FOVCircle.Position = center
+				FOVCircle.Radius = Config.FOVRadius
+				FOVCircle.Visible = Config.AimbotEnabled and Config.ShowFOV
+			end
+
+			local targets = gatherTargets()
+			latestTargets = targets
+			local activeModels: { [Model]: boolean } = {}
+			for _, t in ipairs(targets) do
+				activeModels[t.model] = true
+			end
+
+			-- Clean stale ESP models
+			for model, _ in pairs(ESP_POOL) do
+				if not activeModels[model] then
+					removeESPForModel(model)
+				end
+			end
+
+			-- Render ESP
+			if Config.ESPEnabled and HAS_DRAWING then
+				for _, t in ipairs(targets) do
+					local entry = getOrCreateESP(t.model)
+					if entry then
+						if Config.ESPTeamCheck and not t.isEnemy then
+							hideESPForModel(entry)
+						else
+							local topWorld = t.head.Position + Vector3.new(0, 0.75, 0)
+							local botWorld = t.hrp.Position - Vector3.new(0, 3.0, 0)
+							local top2D, topVis = camera:WorldToViewportPoint(topWorld)
+							local bot2D, botVis = camera:WorldToViewportPoint(botWorld)
+
+							if (topVis or botVis) and top2D.Z > 0 and bot2D.Z > 0 then
+								local color = if t.isEnemy then Colors.Enemy else Colors.Ally
+								local h = math.max(12, math.abs(bot2D.Y - top2D.Y))
+								local w = h * 0.58
+								local x = top2D.X - w * 0.5
+								local y = math.min(top2D.Y, bot2D.Y)
+
+								-- Box
+								if Config.ESPBox then
+									entry.boxOutline.Position = Vector2.new(x, y)
+									entry.boxOutline.Size = Vector2.new(w, h)
+									entry.boxOutline.Visible = true
+									entry.box.Position = Vector2.new(x, y)
+									entry.box.Size = Vector2.new(w, h)
+									entry.box.Color = color
+									entry.box.Visible = true
+								else
+									entry.boxOutline.Visible = false
+									entry.box.Visible = false
+								end
+
+								-- Line
+								if Config.ESPLine then
+									local fromPt = Vector2.new(vp.X * 0.5, vp.Y)
+									local toPt = Vector2.new(x + w * 0.5, y + h)
+									entry.lineOutline.From = fromPt
+									entry.lineOutline.To = toPt
+									entry.lineOutline.Visible = true
+									entry.line.From = fromPt
+									entry.line.To = toPt
+									entry.line.Color = color
+									entry.line.Visible = true
+								else
+									entry.lineOutline.Visible = false
+									entry.line.Visible = false
+								end
+
+								-- Agent Name
+								if Config.ESPAgent then
+									entry.agentText.Text = t.agentName
+									entry.agentText.Position = Vector2.new(x + w * 0.5, y - 15)
+									entry.agentText.Color = color
+									entry.agentText.Visible = true
+								else
+									entry.agentText.Visible = false
+								end
+
+								-- Health
+								if Config.ESPHealth then
+									local maxHp = math.max(1, t.humanoid.MaxHealth)
+									local hp = math.clamp(t.humanoid.Health, 0, maxHp)
+									local frac = hp / maxHp
+									local barW = 3
+									local barX = x - 6
+									local fillH = math.max(1, h * frac)
+
+									local hpColor = Colors.HealthHigh
+									if frac <= 0.3 then
+										hpColor = Colors.HealthLow
+									elseif frac <= 0.6 then
+										hpColor = Colors.HealthMid
+									end
+
+									entry.healthBg.Position = Vector2.new(barX - 1, y - 1)
+									entry.healthBg.Size = Vector2.new(barW + 2, h + 2)
+									entry.healthBg.Visible = true
+
+									entry.healthFill.Position = Vector2.new(barX, y + (h - fillH))
+									entry.healthFill.Size = Vector2.new(barW, fillH)
+									entry.healthFill.Color = hpColor
+									entry.healthFill.Visible = true
+
+									entry.healthText.Text = tostring(math.ceil(hp))
+									entry.healthText.Position = Vector2.new(barX - 24, y + (h - fillH) - 5)
+									entry.healthText.Color = hpColor
+									entry.healthText.Visible = true
+								else
+									entry.healthBg.Visible = false
+									entry.healthFill.Visible = false
+									entry.healthText.Visible = false
+								end
+							else
+								hideESPForModel(entry)
+							end
+						end
+					end
+				end
+			else
+				for _, entry in pairs(ESP_POOL) do
+					hideESPForModel(entry)
+				end
+			end
+		end)
+	end))
+
+	-- Aimbot Step bound right after CameraModule (200) and FCCamera (201)
+	RunService:BindToRenderStep(AIM_BIND_NAME, Enum.RenderPriority.Camera.Value + 2, function(dt: number)
+		if cleaned then
+			return
+		end
+
+		pcall(function()
+			if not Config.AimbotEnabled then
+				remX = 0
+				remY = 0
+				return
+			end
+			if waitingForBind or UserInputService:GetFocusedTextBox() then
+				return
+			end
+			if Config.AimKey == Enum.UserInputType.MouseButton1 and isCursorOverMenu() then
+				return
+			end
+			if not isInputHeld(Config.AimKey) then
+				remX = 0
+				remY = 0
+				return
+			end
+			if not isLocalPlayerAlive() then
+				return
+			end
+
+			local camera = Workspace.CurrentCamera
+			if not camera or camera.CameraType == Enum.CameraType.Scriptable then
+				return
+			end
+
+			local vp = camera.ViewportSize
+			local center = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+
+			local bestDist = Config.FOVRadius
+			local bestPart: BasePart? = nil
+			local bestScreenPos: Vector2? = nil
+
+			for _, t in ipairs(latestTargets) do
+				if t.isEnemy and t.humanoid.Health > 0 then
+					local part = if Config.AimTargetPart == "Body" then t.hrp else t.head
+					local scr, onScreen = camera:WorldToViewportPoint(part.Position)
+					if onScreen and scr.Z > 0 then
+						local pt = Vector2.new(scr.X, scr.Y)
+						local dist = (pt - center).Magnitude
+						if dist <= bestDist then
+							if (not Config.AimWallCheck) or isPartVisible(camera, part, t.model) then
+								bestDist = dist
+								bestPart = part
+								bestScreenPos = pt
+							end
+						end
+					end
+				end
+			end
+
+			if not bestPart or not bestScreenPos then
+				remX = 0
+				remY = 0
+				return
+			end
+
+			local norm = (math.clamp(Config.Smoothness, 1, 100) - 1) / 99
+			local speedFactor = 0.04 + (norm ^ 1.35) * 0.91
+			local alpha = math.clamp(1 - (1 - speedFactor) ^ (math.max(dt, 0.001) * 60), 0.02, 0.96)
+			jitterPhase += dt * 7.5
+
+			if Config.AimMode == "Mouse" and type(mousemoverel) == "function" then
+				local rbxActive = type(isrbxactive) ~= "function" or isrbxactive()
+				if not rbxActive then
+					return
+				end
+
+				local dx = (bestScreenPos.X - center.X) * alpha
+				local dy = (bestScreenPos.Y - center.Y) * alpha
+
+				if bestDist < 8 and Config.Smoothness < 100 then
+					dx += math.sin(jitterPhase) * 0.45
+					dy += math.cos(jitterPhase * 1.13) * 0.45
+				end
+
+				local maxStep = 20 + norm * 110
+				local stepMag = math.sqrt(dx * dx + dy * dy)
+				if stepMag > maxStep then
+					local scale = maxStep / stepMag
+					dx *= scale
+					dy *= scale
+				end
+
+				-- Accumulate sub-pixel fractions so low smoothness doesn't truncate to 0
+				remX += dx
+				remY += dy
+				local moveX = math.modf(remX)
+				local moveY = math.modf(remY)
+				remX -= moveX
+				remY -= moveY
+
+				if moveX ~= 0 or moveY ~= 0 then
+					mousemoverel(moveX, moveY)
+				end
+			else
+				-- Camera mode: runs at Camera + 2 so ClassicCamera preserves LookVector cleanly
+				local camPos = camera.CFrame.Position
+				local dir = bestPart.Position - camPos
+				if dir.Magnitude < 0.01 then
+					return
+				end
+
+				local curLook = camera.CFrame.LookVector
+				local desiredLook = dir.Unit
+				local dot = math.clamp(curLook:Dot(desiredLook), -1, 1)
+				local angleDeg = math.deg(math.acos(dot))
+
+				local maxDegPerFrame = 6 + norm * 84
+				local stepAlpha = alpha
+				if angleDeg > 0.01 and (angleDeg * stepAlpha) > maxDegPerFrame then
+					stepAlpha = math.clamp(maxDegPerFrame / angleDeg, 0.01, 1)
+				end
+
+				local newLook = curLook:Lerp(desiredLook, stepAlpha).Unit
+				if angleDeg < 1.0 and Config.Smoothness < 100 then
+					local jScale = 0.0015 * (1 - norm * 0.8)
+					newLook = (
+						newLook
+						+ camera.CFrame.RightVector * (math.sin(jitterPhase) * jScale)
+						+ camera.CFrame.UpVector * (math.cos(jitterPhase * 1.13) * jScale)
+					).Unit
+				end
+
+				camera.CFrame = CFrame.lookAt(camPos, camPos + newLook)
+			end
+		end)
+	end)
+end
+
+-- Initialize
+installWatcherGuard()
+buildUI()
+startLoop()
+
+for _, plr in ipairs(Players:GetPlayers()) do
+	checkModeratorPlayer(plr)
+end
+trackConn(Players.PlayerAdded:Connect(checkModeratorPlayer))
+trackConn(Players.PlayerRemoving:Connect(function(plr)
+	DISMISSED_MODS[plr.UserId] = nil
+end))
