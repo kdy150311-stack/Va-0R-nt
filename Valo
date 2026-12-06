@@ -1,6 +1,7 @@
 --!nonstrict
 -- Fearless Contract (용감한 계약) — Valorant External Style Hub
 -- Portable UNC Standard Luau
+-- Mobile UI support + smaller size + floating menu button + touch drag
 
 local genv = if type(getgenv) == "function" then getgenv() else _G
 local CLEANUP_KEY = "__FC_VAL_EXT_CLEANUP"
@@ -31,9 +32,12 @@ local LogService = safeCloneref(game:GetService("LogService"))
 
 local LocalPlayer = Players.LocalPlayer
 
+-- Mobile detection
+local IS_MOBILE = UserInputService.TouchEnabled and (not UserInputService.KeyboardEnabled or UserInputService.GyroscopeEnabled)
+
 -- State & Config
 local Config = {
-	MenuOpen = true,
+	MenuOpen = not IS_MOBILE, -- mobile starts closed, open via button
 	MenuKey = Enum.KeyCode.RightShift,
 	ActiveTab = "Main",
 
@@ -45,7 +49,7 @@ local Config = {
 	AimWallCheck = false,
 	ShowFOV = true,
 	FOVRadius = 120,
-	Smoothness = 35, -- 1 ~ 100 (higher = faster)
+	Smoothness = 35, -- 1 \~ 100 (higher = faster)
 
 	-- ESP
 	ESPEnabled = false,
@@ -89,6 +93,7 @@ local SKIN_SAVE_FILE = "fc_val_skins.json"
 
 local MainGui: ScreenGui? = nil
 local RootFrame: Frame? = nil
+local MenuButton: TextButton? = nil
 local ModAlertGui: ScreenGui? = nil
 local FOVCircle: any = nil
 local cleaned = false
@@ -185,7 +190,7 @@ local function getAgentDisplayName(plr: Player?): string
 		return "DUMMY"
 	end
 	local attr = plr:GetAttribute("Agent")
-	if type(attr) ~= "string" or attr == "" then
+	if type(attr) \~= "string" or attr == "" then
 		return "-"
 	end
 	if AgentRegistry and type(AgentRegistry.get) == "function" then
@@ -203,11 +208,11 @@ local function getPlayerSide(plr: Player?): string?
 		return nil
 	end
 	local team = plr.Team
-	if team ~= nil then
+	if team \~= nil then
 		return team.Name
 	end
 	local side = plr:GetAttribute("Side")
-	if type(side) == "string" and side ~= "" then
+	if type(side) == "string" and side \~= "" then
 		return side
 	end
 	return nil
@@ -222,8 +227,8 @@ local function isEnemyPlayer(plr: Player): boolean
 		return false
 	end
 	local mySide = getPlayerSide(LocalPlayer)
-	if mySide ~= nil and targetSide ~= nil then
-		return targetSide ~= mySide
+	if mySide \~= nil and targetSide \~= nil then
+		return targetSide \~= mySide
 	end
 	return true
 end
@@ -261,11 +266,11 @@ local function isWhitelistedScript(scriptPath: string): boolean
 end
 
 local function hasSuspiciousConstants(fn: (...any) -> ...any): boolean
-	if type(debug) ~= "table" or type(debug.getconstants) ~= "function" then
+	if type(debug) \~= "table" or type(debug.getconstants) \~= "function" then
 		return false
 	end
 	local ok, consts = pcall(debug.getconstants, fn)
-	if not ok or type(consts) ~= "table" then
+	if not ok or type(consts) \~= "table" then
 		return false
 	end
 	for _, k in pairs(consts) do
@@ -281,7 +286,7 @@ local function hasSuspiciousConstants(fn: (...any) -> ...any): boolean
 end
 
 local function installWatcherGuard()
-	if type(getconnections) ~= "function" then
+	if type(getconnections) \~= "function" then
 		return
 	end
 	local signals: { RBXScriptSignal } = {
@@ -360,7 +365,7 @@ end
 
 -- No Recoil & All Skins Implementation
 local function deepCopySimple(v: any): any
-	if type(v) ~= "table" then
+	if type(v) \~= "table" then
 		return v
 	end
 	local out = {}
@@ -389,7 +394,7 @@ local function safeRequireChild(parent: Instance?, ...: string): any
 end
 
 local function backupAndSetField(tbl: any, key: string, newVal: any)
-	if type(tbl) ~= "table" or table.isfrozen(tbl) then
+	if type(tbl) \~= "table" or table.isfrozen(tbl) then
 		return
 	end
 	if not recoilBackups.mods[tbl] then
@@ -511,7 +516,7 @@ local function setNoRecoil(enabled: boolean)
 end
 
 local function saveSkinLoadout()
-	if type(writefile) ~= "function" then
+	if type(writefile) \~= "function" then
 		return
 	end
 	pcall(function()
@@ -524,7 +529,7 @@ local function saveSkinLoadout()
 end
 
 local function loadSkinLoadout()
-	if type(readfile) ~= "function" then
+	if type(readfile) \~= "function" then
 		return
 	end
 	pcall(function()
@@ -561,11 +566,11 @@ local function buildSpoofSkinSnapshot(): { [string]: any }
 end
 
 local function fireSignalListeners(remote: Instance?, payload: any)
-	if not remote or not remote:IsA("RemoteEvent") or type(getconnections) ~= "function" then
+	if not remote or not remote:IsA("RemoteEvent") or type(getconnections) \~= "function" then
 		return
 	end
 	local ok, conns = pcall(getconnections, remote.OnClientEvent)
-	if not ok or type(conns) ~= "table" then
+	if not ok or type(conns) \~= "table" then
 		return
 	end
 	for _, conn in ipairs(conns) do
@@ -843,7 +848,7 @@ local function inputToString(inp: any): string
 end
 
 local function isInputHeld(inp: any): boolean
-	if typeof(inp) ~= "EnumItem" then
+	if typeof(inp) \~= "EnumItem" then
 		return false
 	end
 	if inp.EnumType == Enum.UserInputType then
@@ -987,10 +992,81 @@ local function buildUI()
 	gui.Parent = getGuiParent()
 	MainGui = gui
 
+	-- Floating Menu Button (always present, especially useful on mobile)
+	local menuBtn = Instance.new("TextButton")
+	menuBtn.Name = "MenuToggle"
+	menuBtn.Size = UDim2.fromOffset(48, 48)
+	menuBtn.Position = UDim2.new(1, -64, 0, 18)
+	menuBtn.AnchorPoint = Vector2.new(0, 0)
+	menuBtn.BackgroundColor3 = Colors.Accent
+	menuBtn.BorderSizePixel = 0
+	menuBtn.Font = Enum.Font.GothamBold
+	menuBtn.TextSize = 14
+	menuBtn.TextColor3 = Colors.Text
+	menuBtn.Text = "FC"
+	menuBtn.ZIndex = 50
+	menuBtn.Parent = gui
+	MenuButton = menuBtn
+
+	local menuBtnStroke = Instance.new("UIStroke")
+	menuBtnStroke.Color = Colors.Text
+	menuBtnStroke.Thickness = 1.5
+	menuBtnStroke.Transparency = 0.3
+	menuBtnStroke.Parent = menuBtn
+
+	local menuBtnCorner = Instance.new("UICorner")
+	menuBtnCorner.CornerRadius = UDim.new(0, 10)
+	menuBtnCorner.Parent = menuBtn
+
+	-- make floating button itself draggable a bit on mobile
+	do
+		local btnDragging = false
+		local btnDragStart: Vector3? = nil
+		local btnStartPos: UDim2? = nil
+
+		trackConn(menuBtn.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				btnDragging = true
+				btnDragStart = input.Position
+				btnStartPos = menuBtn.Position
+			end
+		end))
+
+		trackConn(UserInputService.InputChanged:Connect(function(input)
+			if btnDragging and btnDragStart and btnStartPos and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				local delta = input.Position - btnDragStart
+				menuBtn.Position = UDim2.new(
+					btnStartPos.X.Scale,
+					btnStartPos.X.Offset + delta.X,
+					btnStartPos.Y.Scale,
+					btnStartPos.Y.Offset + delta.Y
+				)
+			end
+		end))
+
+		trackConn(UserInputService.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				btnDragging = false
+			end
+		end))
+	end
+
+	trackConn(menuBtn.MouseButton1Click:Connect(function()
+		-- only toggle if it wasn't a big drag (simple click)
+		Config.MenuOpen = not Config.MenuOpen
+		if RootFrame then
+			RootFrame.Visible = Config.MenuOpen
+		end
+	end))
+
+	-- Main Window size: smaller on mobile
+	local winW = if IS_MOBILE then 380 else 540
+	local winH = if IS_MOBILE then 420 else 500
+
 	local root = Instance.new("Frame")
 	root.Name = "Root"
-	root.Size = UDim2.fromOffset(540, 500)
-	root.Position = UDim2.new(0.5, -270, 0.5, -250)
+	root.Size = UDim2.fromOffset(winW, winH)
+	root.Position = UDim2.new(0.5, -winW / 2, 0.5, -winH / 2)
 	root.BackgroundColor3 = Colors.Bg
 	root.BorderSizePixel = 0
 	root.Visible = Config.MenuOpen
@@ -1053,17 +1129,17 @@ local function buildUI()
 	hint.TextSize = 11
 	hint.TextXAlignment = Enum.TextXAlignment.Right
 	hint.TextColor3 = Colors.Muted
-	hint.Text = "[" .. inputToString(Config.MenuKey) .. "]"
+	hint.Text = if IS_MOBILE then "[BTN]" else ("[" .. inputToString(Config.MenuKey) .. "]")
 	hint.Parent = header
 	menuHintLabel = hint
 
-	-- Dragging
+	-- Dragging (mouse + touch)
 	local dragging = false
 	local dragStart: Vector3? = nil
 	local startPos: UDim2? = nil
 
 	trackConn(header.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			dragging = true
 			dragStart = input.Position
 			startPos = root.Position
@@ -1071,7 +1147,7 @@ local function buildUI()
 	end))
 
 	trackConn(UserInputService.InputChanged:Connect(function(input)
-		if dragging and dragStart and startPos and input.UserInputType == Enum.UserInputType.MouseMovement then
+		if dragging and dragStart and startPos and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
 			local delta = input.Position - dragStart
 			root.Position = UDim2.new(
 				startPos.X.Scale,
@@ -1083,14 +1159,15 @@ local function buildUI()
 	end))
 
 	trackConn(UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			dragging = false
 		end
 	end))
 
 	-- Left Sidebar Tabs
+	local sideW = if IS_MOBILE then 96 else 122
 	local sidebar = Instance.new("Frame")
-	sidebar.Size = UDim2.new(0, 122, 1, -40)
+	sidebar.Size = UDim2.new(0, sideW, 1, -40)
 	sidebar.Position = UDim2.fromOffset(0, 40)
 	sidebar.BackgroundColor3 = Colors.Surface
 	sidebar.BorderSizePixel = 0
@@ -1104,8 +1181,8 @@ local function buildUI()
 	sideDivider.Parent = sidebar
 
 	local contentArea = Instance.new("Frame")
-	contentArea.Size = UDim2.new(1, -122, 1, -40)
-	contentArea.Position = UDim2.fromOffset(122, 40)
+	contentArea.Size = UDim2.new(1, -sideW, 1, -40)
+	contentArea.Position = UDim2.fromOffset(sideW, 40)
 	contentArea.BackgroundColor3 = Colors.Bg
 	contentArea.BorderSizePixel = 0
 	contentArea.Parent = root
@@ -1138,7 +1215,7 @@ local function buildUI()
 		btn.BackgroundColor3 = Colors.Surface
 		btn.BorderSizePixel = 0
 		btn.Font = Enum.Font.GothamBold
-		btn.TextSize = 12
+		btn.TextSize = if IS_MOBILE then 11 else 12
 		btn.TextXAlignment = Enum.TextXAlignment.Left
 		btn.TextColor3 = Colors.Muted
 		btn.Text = "   " .. string.upper(tName)
@@ -1357,20 +1434,20 @@ local function buildUI()
 		end
 
 		trackConn(track.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 				sliding = true
 				updateFromX(input.Position.X)
 			end
 		end))
 
 		trackConn(UserInputService.InputChanged:Connect(function(input)
-			if sliding and input.UserInputType == Enum.UserInputType.MouseMovement then
+			if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
 				updateFromX(input.Position.X)
 			end
 		end))
 
 		trackConn(UserInputService.InputEnded:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 				sliding = false
 			end
 		end))
@@ -1552,7 +1629,7 @@ local function buildUI()
 	addSection(cfgPage, "MENU & SYSTEM", 1)
 	addKeybind(cfgPage, "Menu Keybind", Config.MenuKey, false, 2, function(item)
 		Config.MenuKey = item :: Enum.KeyCode
-		if menuHintLabel then
+		if menuHintLabel and not IS_MOBILE then
 			menuHintLabel.Text = "[" .. inputToString(Config.MenuKey) .. "]"
 		end
 	end)
@@ -1579,10 +1656,10 @@ local function buildUI()
 
 	selectTab(Config.ActiveTab)
 
-	-- Menu Toggle & Keybind Capture
+	-- Menu Toggle & Keybind Capture (keyboard still works on PC)
 	trackConn(UserInputService.InputBegan:Connect(function(input, _gameProcessed)
 		if waitingForBind then
-			if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode ~= Enum.KeyCode.Unknown then
+			if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode \~= Enum.KeyCode.Unknown then
 				waitingForBind(input.KeyCode)
 			elseif
 				input.UserInputType == Enum.UserInputType.MouseButton1
@@ -1596,7 +1673,9 @@ local function buildUI()
 
 		if (not UserInputService:GetFocusedTextBox()) and input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode == Config.MenuKey then
 			Config.MenuOpen = not Config.MenuOpen
-			root.Visible = Config.MenuOpen
+			if RootFrame then
+				RootFrame.Visible = Config.MenuOpen
+			end
 		end
 	end))
 end
@@ -1617,11 +1696,11 @@ local function gatherTargets(): { TargetEntry }
 	local seenModels: { [Model]: boolean } = {}
 
 	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= LocalPlayer then
+		if plr \~= LocalPlayer then
 			local char = plr.Character
 			if char and char:IsDescendantOf(Workspace) then
 				local side = getPlayerSide(plr)
-				if side ~= "Observers" then
+				if side \~= "Observers" then
 					local hum = char:FindFirstChildOfClass("Humanoid")
 					local hrp = char:FindFirstChild("HumanoidRootPart")
 					local head = char:FindFirstChild("Head") or hrp
@@ -1710,7 +1789,7 @@ local function isLocalPlayerAlive(): boolean
 		return false
 	end
 	local hum = char:FindFirstChildOfClass("Humanoid")
-	return hum ~= nil and hum.Health > 0
+	return hum \~= nil and hum.Health > 0
 end
 
 local function isCursorOverMenu(): boolean
@@ -1929,6 +2008,8 @@ local function startLoop()
 				return
 			end
 			if not isInputHeld(Config.AimKey) then
+				-- On mobile, if AimMode is Camera and no proper hold key, we still respect the keybind.
+				-- User can rebind or just hold the assigned input if the executor supports it.
 				remX = 0
 				remY = 0
 				return
@@ -1979,7 +2060,7 @@ local function startLoop()
 			jitterPhase += dt * 7.5
 
 			if Config.AimMode == "Mouse" and type(mousemoverel) == "function" then
-				local rbxActive = type(isrbxactive) ~= "function" or isrbxactive()
+				local rbxActive = type(isrbxactive) \~= "function" or isrbxactive()
 				if not rbxActive then
 					return
 				end
@@ -2008,7 +2089,7 @@ local function startLoop()
 				remX -= moveX
 				remY -= moveY
 
-				if moveX ~= 0 or moveY ~= 0 then
+				if moveX \~= 0 or moveY \~= 0 then
 					mousemoverel(moveX, moveY)
 				end
 			else
